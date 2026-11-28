@@ -1,0 +1,239 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Skybound Blocks</title>
+<link rel="icon" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAY0lEQVR4nGNgoAbgEtP5Tw4maEDqzV9gTJYBII2V9yAYlyE4DYBp7n0CwbgMwWoAsuYFLyEYlyEYBqBr3vIegnEZgmIANs0nvkAwLkOoawDFXqBKIFIlGqmSkKiSlEnKTJQAAP8JrLRiBw1JAAAAAElFTkSuQmCC">
+<style>
+  :root {
+    --ink: #e9f6ff;
+    --muted: #9fb6cb;
+    --cyan: #7fe6ff;
+    --amber: #ffc27d;
+    --panel: rgba(8, 15, 28, 0.74);
+    --edge: rgba(150, 210, 240, 0.22);
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; height: 100%; overflow: hidden; background: #060b16; color: var(--ink);
+    font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+    -webkit-user-select: none; user-select: none;
+  }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; outline: none; }
+  #vignette {
+    position: fixed; inset: 0; pointer-events: none;
+    background: radial-gradient(ellipse at center, rgba(0,0,0,0) 55%, rgba(2,6,14,0.55) 100%);
+  }
+  .hidden { display: none !important; }
+
+  /* ---------- boot ---------- */
+  #boot {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 18px; background: #060b16; z-index: 40; color: var(--muted);
+    letter-spacing: .18em; font-size: 12px; text-transform: uppercase;
+  }
+  .boot-ring {
+    width: 42px; height: 42px; border-radius: 50%;
+    border: 2px solid rgba(127,230,255,.18); border-top-color: var(--cyan);
+    animation: spin 1s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  /* ---------- HUD ---------- */
+  #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10; }
+  #shards {
+    position: absolute; top: 22px; left: 24px;
+    padding: 12px 16px 11px; border-radius: 12px;
+    background: linear-gradient(160deg, rgba(10,20,36,.72), rgba(10,20,36,.35));
+    border: 1px solid var(--edge); backdrop-filter: blur(5px);
+  }
+  .shard-label { font-size: 10px; letter-spacing: .26em; color: var(--muted); }
+  .shard-row { font-size: 27px; font-weight: 700; line-height: 1.15; letter-spacing: .02em; }
+  .shard-row .slash { color: var(--muted); font-weight: 400; margin: 0 3px; }
+  #shard-count { color: var(--cyan); text-shadow: 0 0 18px rgba(127,230,255,.45); }
+  #pips { display: flex; gap: 4px; margin-top: 7px; }
+  #pips i {
+    width: 7px; height: 7px; transform: rotate(45deg); border-radius: 1px;
+    background: rgba(140,190,220,.18); border: 1px solid rgba(140,190,220,.28);
+    transition: background .2s, box-shadow .2s;
+  }
+  #pips i.on { background: var(--cyan); border-color: var(--cyan); box-shadow: 0 0 8px rgba(127,230,255,.8); }
+
+  .tag {
+    position: absolute; top: 24px; right: 24px; padding: 7px 12px; border-radius: 999px;
+    font-size: 10px; letter-spacing: .22em; font-weight: 600;
+    border: 1px solid rgba(127,230,255,.35); color: var(--cyan);
+    background: rgba(8,22,38,.55); opacity: 0; transform: translateY(-6px);
+    transition: opacity .25s, transform .25s;
+  }
+  .tag.on { opacity: 1; transform: translateY(0); }
+  #glide { top: 62px; color: var(--amber); border-color: rgba(255,194,125,.4); }
+
+  #crosshair { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; opacity: .9; }
+  #crosshair i { position: absolute; background: #fff; box-shadow: 0 0 3px rgba(0,0,0,.9); }
+  #crosshair i:first-child { left: 10px; top: 3px; width: 2px; height: 16px; }
+  #crosshair i:last-child { left: 3px; top: 10px; width: 16px; height: 2px; }
+
+  #selected-name {
+    position: absolute; left: 50%; bottom: 104px; transform: translateX(-50%);
+    font-size: 11px; letter-spacing: .24em; text-transform: uppercase; color: var(--muted);
+    text-shadow: 0 1px 4px rgba(0,0,0,.9); transition: color .15s;
+  }
+  #hotbar {
+    position: absolute; left: 50%; bottom: 24px; transform: translateX(-50%);
+    display: flex; gap: 8px; padding: 8px; border-radius: 16px;
+    background: rgba(7,14,26,.6); border: 1px solid var(--edge); backdrop-filter: blur(6px);
+  }
+  .slot {
+    position: relative; width: 58px; height: 58px; border-radius: 10px; overflow: hidden;
+    background: linear-gradient(155deg, rgba(40,58,80,.5), rgba(12,22,38,.7));
+    border: 1px solid rgba(160,200,225,.2); transition: transform .12s, border-color .12s, box-shadow .12s;
+  }
+  .slot canvas { position: absolute; inset: 5px; width: 48px; height: 48px; image-rendering: pixelated; }
+  .slot .num {
+    position: absolute; left: 5px; top: 3px; font-size: 9px; color: var(--muted);
+    text-shadow: 0 1px 2px #000; font-weight: 700;
+  }
+  .slot.sel {
+    border-color: var(--cyan); transform: translateY(-5px);
+    box-shadow: 0 0 0 1px rgba(127,230,255,.5), 0 8px 22px rgba(0,0,0,.55), 0 0 22px rgba(127,230,255,.25);
+  }
+  .slot.sel .num { color: var(--cyan); }
+  #toast {
+    position: absolute; left: 50%; bottom: 160px; transform: translateX(-50%) translateY(8px);
+    font-size: 13px; letter-spacing: .06em; color: #dff6ff;
+    background: rgba(8,18,32,.72); border: 1px solid rgba(127,230,255,.25);
+    border-radius: 999px; padding: 8px 18px; opacity: 0; transition: opacity .2s, transform .2s;
+    white-space: nowrap;
+  }
+  #toast.on { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* ---------- overlays ---------- */
+  .overlay {
+    position: fixed; inset: 0; z-index: 30; display: flex; align-items: center;
+    padding: 6vh 6vw; background: radial-gradient(ellipse at 70% 40%, rgba(4,9,20,.05), rgba(4,9,20,.72));
+  }
+  .panel {
+    width: min(560px, 100%); padding: 34px 38px 30px; border-radius: 22px;
+    background: var(--panel); border: 1px solid var(--edge);
+    box-shadow: 0 30px 80px rgba(0,0,0,.55), inset 0 1px 0 rgba(255,255,255,.05);
+    backdrop-filter: blur(10px);
+  }
+  .eyebrow { margin: 0 0 14px; font-size: 10px; letter-spacing: .32em; text-transform: uppercase; color: var(--cyan); }
+  h1 {
+    margin: 0; font-size: clamp(46px, 7vw, 78px); line-height: .9; letter-spacing: -.02em;
+    font-weight: 800; color: #f4fbff; text-shadow: 0 0 40px rgba(127,230,255,.18);
+  }
+  h1 span {
+    background: linear-gradient(100deg, #ffd9a4, #ff9e6b 45%, #ffc27d);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .tagline { margin: 16px 0 0; font-size: 15px; color: var(--muted); letter-spacing: .02em; }
+  .goal-line {
+    margin: 18px 0 0; padding: 12px 14px; border-radius: 12px; font-size: 13px; line-height: 1.5;
+    color: #cfe7f5; background: rgba(127,230,255,.07); border: 1px solid rgba(127,230,255,.16);
+  }
+  .goal-line b { color: var(--cyan); font-weight: 600; }
+  .controls {
+    list-style: none; margin: 20px 0 0; padding: 0; display: grid;
+    grid-template-columns: 1fr 1fr; gap: 7px 18px;
+  }
+  .controls li { display: flex; align-items: center; gap: 9px; font-size: 12px; color: var(--muted); }
+  kbd {
+    display: inline-block; min-width: 74px; padding: 4px 7px; border-radius: 6px; text-align: center;
+    font-family: ui-monospace, "SFMono-Regular", Consolas, monospace; font-size: 10px; color: #dff3ff;
+    background: rgba(130,190,220,.1); border: 1px solid rgba(150,205,235,.22);
+    border-bottom-color: rgba(150,205,235,.35);
+  }
+  .btn {
+    margin-top: 24px; width: 100%; padding: 14px 18px; border-radius: 12px; cursor: pointer;
+    font-size: 13px; font-weight: 700; letter-spacing: .16em; text-transform: uppercase;
+    color: #06121c; background: linear-gradient(100deg, #9ff0ff, #7fe6ff 45%, #b9f4d8);
+    border: 1px solid rgba(210,250,255,.7); box-shadow: 0 8px 28px rgba(127,230,255,.22);
+    transition: transform .12s, box-shadow .12s;
+  }
+  .btn:hover { transform: translateY(-1px); box-shadow: 0 12px 34px rgba(127,230,255,.32); }
+  .btn:active { transform: translateY(1px); }
+  .foot { margin: 16px 0 0; font-size: 10px; letter-spacing: .07em; color: rgba(159,182,203,.7); }
+
+  #pause .panel, #end .panel { width: min(480px, 100%); text-align: center; }
+  #pause h2, #end h2 { margin: 0 0 10px; font-size: 34px; letter-spacing: -.01em; }
+  #end h2 span { color: var(--amber); }
+  #pause p, #end p { margin: 0 0 6px; color: var(--muted); font-size: 14px; line-height: 1.55; }
+  .end-stats { display: flex; justify-content: center; gap: 26px; margin: 20px 0 4px; }
+  .end-stats div { font-size: 10px; letter-spacing: .2em; color: var(--muted); text-transform: uppercase; }
+  .end-stats b { display: block; margin-top: 4px; font-size: 24px; letter-spacing: 0; color: var(--ink); }
+  #end-title.win { color: var(--cyan); text-shadow: 0 0 30px rgba(127,230,255,.35); }
+  #end-title.lose { color: var(--amber); }
+</style>
+</head>
+<body>
+<canvas id="game" tabindex="0"></canvas>
+<div id="vignette"></div>
+
+<div id="boot">
+  <div class="boot-ring"></div>
+  <p>Shaping the islands…</p>
+</div>
+
+<div id="hud" class="hidden">
+  <div id="shards">
+    <div class="shard-label">SKY SHARDS</div>
+    <div class="shard-row"><span id="shard-count">0</span><span class="slash">/</span><span id="shard-goal">12</span></div>
+    <div id="pips"></div>
+  </div>
+  <div id="gravity" class="tag">LOW GRAVITY</div>
+  <div id="glide" class="tag">GLIDING</div>
+  <div id="crosshair"><i></i><i></i></div>
+  <div id="selected-name">Grass</div>
+  <div id="hotbar"></div>
+  <div id="toast"></div>
+</div>
+
+<div id="title" class="overlay">
+  <div class="panel">
+    <p class="eyebrow">A voxel sandbox in the broken sky</p>
+    <h1>SKYBOUND<br><span>BLOCKS</span></h1>
+    <p class="tagline">Low gravity. High islands. One long way down.</p>
+    <div class="goal-line">Mine <b>12 sky shards</b> from the glowing crystal, and don’t let the void take you first.</div>
+    <ul class="controls">
+      <li><kbd>W A S D</kbd><span>move</span></li>
+      <li><kbd>Mouse</kbd><span>look</span></li>
+      <li><kbd>Space</kbd><span>jump · hold to glide</span></li>
+      <li><kbd>Left click</kbd><span>break block</span></li>
+      <li><kbd>Right click</kbd><span>place block</span></li>
+      <li><kbd>1 – 6</kbd><span>choose block</span></li>
+      <li><kbd>Esc</kbd><span>pause</span></li>
+      <li><kbd>Wheel</kbd><span>cycle blocks</span></li>
+    </ul>
+    <button id="start-btn" class="btn">Enter the sky</button>
+    <p class="foot">Procedural islands · day and night · your own quiet sky</p>
+  </div>
+</div>
+
+<div id="pause" class="overlay hidden">
+  <div class="panel">
+    <p class="eyebrow">The sky waits</p>
+    <h2>Paused</h2>
+    <p>Click below to look around again.</p>
+    <button id="resume-btn" class="btn">Resume</button>
+  </div>
+</div>
+
+<div id="end" class="overlay hidden">
+  <div class="panel">
+    <p class="eyebrow" id="end-eyebrow">Run complete</p>
+    <h2 id="end-title">The sky is yours</h2>
+    <p id="end-reason"></p>
+    <div class="end-stats">
+      <div>Shards<b id="end-shards">0</b></div>
+      <div>Time<b id="end-time">0:00</b></div>
+    </div>
+    <button id="again-btn" class="btn">Fly again</button>
+  </div>
+</div>
+
+<script type="module" src="./src/main.js"></script>
+</body>
+</html>

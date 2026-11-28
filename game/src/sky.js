@@ -1,0 +1,172 @@
+// The sky: a gradient dome with the sun and moon drawn in the shader, a field of stars that fades in
+// at night, and the palette that drives both the sky and the lighting on the blocks. A phase of 0.25
+// is noon, 0.5 sunset, 0.75 midnight.
+import * as THREE from '../vendor/three.module.min.js';
+import { makeRng } from './random.js';
+
+const domeVertex = /* glsl */ `
+  varying vec3 vDir;
+  void main() {
+    vDir = position;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  }
+`;
+
+const domeFragment = /* glsl */ `
+  uniform vec3 uZenith;
+  uniform vec3 uHorizon;
+  uniform vec3 uSunColor;
+  uniform vec3 uSunDir;
+  uniform float uWarm;
+  uniform float uNight;
+
+  varying vec3 vDir;
+
+  void main() {
+    vec3 d = normalize(vDir);
+    float h = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 col = mix(uHorizon, uZenith, smoothstep(0.46, 0.96, h));
+    float band = 1.0 - smoothstep(0.0, 0.34, abs(d.y));
+    col = mix(col, uHorizon * 1.12, uWarm * band * 0.6);
+
+    float sun = max(dot(d, normalize(uSunDir)), 0.0);
+    col += uSunColor * (pow(sun, 1300.0) * 3.2 + pow(sun, 28.0) * (0.16 + uWarm * 0.6));
+    float moon = max(dot(d, normalize(-uSunDir)), 0.0);
+    col += vec3(0.62, 0.72, 0.98) * pow(moon, 1600.0) * 1.5 * uNight;
+    col += uHorizon * 0.06;
+
+    gl_FragColor = vec4(col, 1.0);
+  }
+`;
+
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+
+function starField(count, radius, seed) {
+  const rng = makeRng(seed);
+  const positions = new Float32Array(count * 3);
+  for (let i = 0; i < count; i += 1) {
+    const u = rng() * 2 - 1;
+    const a = rng() * Math.PI * 2;
+    const s = Math.sqrt(1 - u * u);
+    positions[i * 3] = Math.cos(a) * s * radius;
+    positions[i * 3 + 1] = Math.abs(u) * radius * 0.92 + 6;
+    positions[i * 3 + 2] = Math.sin(a) * s * radius;
+  }
+  return positions;
+}
+
+const DAY = { zen: 0x2f6fc4, hor: 0xb6dcf0, sun: 0xfff4dc, amb: 0xc6d6e2 };
+const DUSK = { zen: 0x3d3a78, hor: 0xff8b55, sun: 0xffc38a, amb: 0xe0b49a };
+const NIGHT = { zen: 0x050b1e, hor: 0x16224a, sun: 0x9db9e8, amb: 0x46516e };
+
+export function createSky() {
+  const group = new THREE.Group();
+
+  const uniforms = {
+    uZenith: { value: new THREE.Color(NIGHT.zen) },
+    uHorizon: { value: new THREE.Color(NIGHT.hor) },
+    uSunColor: { value: new THREE.Color(NIGHT.sun) },
+    uSunDir: { value: new THREE.Vector3(0, -1, 0) },
+    uWarm: { value: 0 },
+    uNight: { value: 0 },
+  };
+
+  const dome = new THREE.Mesh(
+    new THREE.SphereGeometry(520, 32, 20),
+    new THREE.ShaderMaterial({
+      uniforms,
+      vertexShader: domeVertex,
+      fragmentShader: domeFragment,
+      side: THREE.BackSide,
+      depthWrite: false,
+      fog: false,
+    }),
+  );
+  dome.frustumCulled = false;
+  dome.renderOrder = -10;
+  group.add(dome);
+
+  const nearStars = new THREE.Points(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starField(1100, 470, 0x57a1), 3)),
+    new THREE.PointsMaterial({ color: 0xdfeaff, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }),
+  );
+  nearStars.frustumCulled = false;
+  group.add(nearStars);
+
+  const brightStars = new THREE.Points(
+    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starField(70, 468, 0x9f01), 3)),
+    new THREE.PointsMaterial({ color: 0xffffff, size: 2.6, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }),
+  );
+  brightStars.frustumCulled = false;
+  group.add(brightStars);
+
+  const sunDir = new THREE.Vector3();
+  const moonDir = new THREE.Vector3();
+  const lightDir = new THREE.Vector3();
+  const sunColor = new THREE.Color();
+  const ambient = new THREE.Color();
+  const fog = new THREE.Color();
+
+  const state = {
+    sunDir,
+    lightDir,
+    sunColor,
+    ambient,
+    fog,
+    sunStrength: 1,
+    night: 0,
+    warm: 0,
+    dayness: 1,
+    fogNear: 88,
+    fogFar: 300,
+  };
+
+  function update(phase, elapsed, camera) {
+    const angle = phase * Math.PI * 2;
+    sunDir.set(Math.cos(angle) * 0.96, Math.sin(angle), -0.3).normalize();
+    moonDir.copy(sunDir).multiplyScalar(-1);
+    const elevation = sunDir.y;
+    const dayness = clamp01((elevation + 0.1) / 0.48);
+    const night = clamp01((-elevation + 0.02) / 0.3);
+    const warm = clamp01(1 - Math.abs(elevation) / 0.36) * (1 - night * 0.5);
+
+    const zen = new THREE.Color(NIGHT.zen).lerp(new THREE.Color(DAY.zen), dayness).lerp(new THREE.Color(DUSK.zen), warm * 0.62);
+    const hor = new THREE.Color(NIGHT.hor).lerp(new THREE.Color(DAY.hor), dayness).lerp(new THREE.Color(DUSK.hor), warm * 0.88);
+    const sun = new THREE.Color(NIGHT.sun).lerp(new THREE.Color(DAY.sun), dayness).lerp(new THREE.Color(DUSK.sun), warm);
+    ambient.copy(new THREE.Color(NIGHT.amb)).lerp(new THREE.Color(DAY.amb), dayness).lerp(new THREE.Color(DUSK.amb), warm * 0.75);
+    fog.copy(hor);
+
+    uniforms.uZenith.value.copy(zen);
+    uniforms.uHorizon.value.copy(hor);
+    uniforms.uSunColor.value.copy(sun);
+    uniforms.uSunDir.value.copy(sunDir);
+    uniforms.uWarm.value = warm;
+    uniforms.uNight.value = night;
+
+    if (elevation >= 0) {
+      lightDir.copy(sunDir);
+      sunColor.copy(sun);
+      state.sunStrength = 0.62 + dayness * 0.34;
+    } else {
+      lightDir.copy(moonDir);
+      sunColor.copy(new THREE.Color(0x8fa8d8)).lerp(new THREE.Color(0xa9c2ee), night);
+      state.sunStrength = 0.36 + night * 0.22;
+    }
+    state.sunColor.copy(sunColor);
+    state.ambient.copy(ambient);
+    state.night = night;
+    state.warm = warm;
+    state.dayness = dayness;
+    state.fogNear = 84 - night * 8;
+    state.fogFar = 300 - night * 50;
+
+    group.position.copy(camera.position);
+    nearStars.rotation.y = elapsed * 0.004;
+    brightStars.rotation.y = elapsed * 0.003;
+    nearStars.material.opacity = night * 0.9;
+    brightStars.material.opacity = night;
+    return state;
+  }
+
+  return { group, update, state, uniforms };
+}

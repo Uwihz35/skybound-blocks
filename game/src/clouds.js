@@ -1,0 +1,54 @@
+// The cloud sea under the islands: three big soft sheets that drift, tint with the sky and fade into
+// the distance fog, so looking down past an island edge reads as a very long fall.
+import * as THREE from '../vendor/three.module.min.js';
+
+const DAY_CLOUD = new THREE.Color(0xf3f7ff);
+const NIGHT_CLOUD = new THREE.Color(0x28344f);
+const DUSK_CLOUD = new THREE.Color(0xffb185);
+
+export function createClouds(texture) {
+  const group = new THREE.Group();
+  const layers = [];
+  const specs = [
+    { y: 6, size: 880, repeat: 5, opacity: 0.5, speed: 0.7 },
+    { y: -5, size: 760, repeat: 8, opacity: 0.34, speed: -1.1 },
+    { y: -22, size: 1150, repeat: 3.2, opacity: 0.62, speed: 0.4 },
+  ];
+
+  const tint = new THREE.Color();
+
+  specs.forEach((spec) => {
+    const map = texture.clone();
+    map.needsUpdate = true;
+    map.repeat.set(spec.repeat, spec.repeat);
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    const material = new THREE.MeshBasicMaterial({
+      map,
+      transparent: true,
+      opacity: spec.opacity,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+      color: 0xffffff,
+    });
+    const plane = new THREE.Mesh(new THREE.PlaneGeometry(spec.size, spec.size), material);
+    plane.rotation.x = -Math.PI / 2;
+    plane.position.set(spec.y * 3, spec.y, 0);
+    plane.frustumCulled = false;
+    group.add(plane);
+    layers.push({ plane, material, spec });
+  });
+
+  function update(dt, sky) {
+    tint.copy(NIGHT_CLOUD).lerp(DAY_CLOUD, sky.dayness).lerp(DUSK_CLOUD, sky.warm * 0.55);
+    layers.forEach(({ plane, material, spec }) => {
+      plane.position.x += spec.speed * dt;
+      if (plane.position.x > 240) plane.position.x = -240;
+      if (plane.position.x < -240) plane.position.x = 240;
+      material.color.copy(tint);
+      material.opacity = spec.opacity * (0.75 + sky.dayness * 0.3);
+    });
+  }
+
+  return { group, update };
+}
