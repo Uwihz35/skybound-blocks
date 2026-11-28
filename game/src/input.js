@@ -2,8 +2,23 @@
 // look, left/right clicks, digits 1-6 and the wheel. Events only queue intents; the loop spends them.
 const HOTBAR_KEYS = 6;
 
+const MOVE_CODES = new Set([
+  'KeyW', 'KeyA', 'KeyS', 'KeyD',
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight',
+  'Space',
+]);
+
+const FORWARD_CODES = ['KeyW', 'ArrowUp'];
+const BACK_CODES = ['KeyS', 'ArrowDown'];
+const RIGHT_CODES = ['KeyD', 'ArrowRight'];
+const LEFT_CODES = ['KeyA', 'ArrowLeft'];
+
+const anyHeld = (keys, codes) => codes.some((code) => keys.has(code));
+
 export function createInput(canvas, hooks = {}) {
   const keys = new Set();
+
+  // Intents collected since the last consume().
   let lookX = 0;
   let lookY = 0;
   let breakQueued = false;
@@ -11,16 +26,26 @@ export function createInput(canvas, hooks = {}) {
   let jumpQueued = false;
   let slotQueued = -1;
   let wheelQueued = 0;
+
   let locked = false;
 
-  const movementKeys = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space']);
+  function resetQueues() {
+    jumpQueued = false;
+    breakQueued = false;
+    placeQueued = false;
+    slotQueued = -1;
+    wheelQueued = 0;
+    lookX = 0;
+    lookY = 0;
+  }
 
   function onKeyDown(event) {
     if (event.code === 'Space' && !event.repeat) jumpQueued = true;
-    if (movementKeys.has(event.code)) event.preventDefault();
+    if (MOVE_CODES.has(event.code)) event.preventDefault();
+
     if (event.code.startsWith('Digit')) {
-      const n = Number(event.code.slice(5));
-      if (n >= 1 && n <= HOTBAR_KEYS) slotQueued = n - 1;
+      const digit = Number(event.code.slice(5));
+      if (digit >= 1 && digit <= HOTBAR_KEYS) slotQueued = digit - 1;
     }
     keys.add(event.code);
   }
@@ -32,7 +57,7 @@ export function createInput(canvas, hooks = {}) {
   function onMouseDown(event) {
     if (!locked) return;
     if (event.button === 0) breakQueued = true;
-    if (event.button === 2) placeQueued = true;
+    else if (event.button === 2) placeQueued = true;
   }
 
   function onMouseMove(event) {
@@ -50,7 +75,7 @@ export function createInput(canvas, hooks = {}) {
   function onLockChange() {
     locked = document.pointerLockElement === canvas;
     if (!locked) keys.clear();
-    if (hooks.onLockChange) hooks.onLockChange(locked);
+    hooks.onLockChange?.(locked);
   }
 
   function onContextMenu(event) {
@@ -58,7 +83,7 @@ export function createInput(canvas, hooks = {}) {
   }
 
   function onClick() {
-    if (!locked && hooks.onCanvasClick) hooks.onCanvasClick();
+    if (!locked) hooks.onCanvasClick?.();
   }
 
   window.addEventListener('keydown', onKeyDown);
@@ -71,9 +96,9 @@ export function createInput(canvas, hooks = {}) {
   document.addEventListener('pointerlockchange', onLockChange);
 
   function consume() {
-    const out = {
-      fwd: (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0),
-      strafe: (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0),
+    const actions = {
+      fwd: (anyHeld(keys, FORWARD_CODES) ? 1 : 0) - (anyHeld(keys, BACK_CODES) ? 1 : 0),
+      strafe: (anyHeld(keys, RIGHT_CODES) ? 1 : 0) - (anyHeld(keys, LEFT_CODES) ? 1 : 0),
       jumpPressed: jumpQueued,
       jumpHeld: keys.has('Space'),
       break: breakQueued,
@@ -83,35 +108,29 @@ export function createInput(canvas, hooks = {}) {
       lookX,
       lookY,
     };
-    jumpQueued = false;
-    breakQueued = false;
-    placeQueued = false;
-    slotQueued = -1;
-    wheelQueued = 0;
-    lookX = 0;
-    lookY = 0;
-    return out;
+    resetQueues();
+    return actions;
   }
 
   function clear() {
-    jumpQueued = false;
-    breakQueued = false;
-    placeQueued = false;
-    slotQueued = -1;
-    wheelQueued = 0;
-    lookX = 0;
-    lookY = 0;
+    resetQueues();
     keys.clear();
+  }
+
+  function requestLock() {
+    window.__lockAttempts = (window.__lockAttempts ?? 0) + 1;
+    const request = canvas.requestPointerLock?.();
+    if (request && request.catch) {
+      request.catch((error) => {
+        window.__lockError = String(error);
+      });
+    }
   }
 
   return {
     consume,
     clear,
-    requestLock: () => {
-      window.__lockAttempts = (window.__lockAttempts ?? 0) + 1;
-      const request = canvas.requestPointerLock?.();
-      if (request && request.catch) request.catch((error) => { window.__lockError = String(error); });
-    },
+    requestLock,
     unlock: () => {
       if (document.pointerLockElement) document.exitPointerLock();
     },

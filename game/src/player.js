@@ -3,67 +3,137 @@
 // resolved one axis at a time against the voxel field.
 import * as THREE from '../vendor/three.module.min.js';
 
-const HALF = 0.3;
-const BODY = 1.8;
-export const EYE = 1.62;
-const EPS = 0.001;
+const HALF_WIDTH = 0.3;
+const BODY_HEIGHT = 1.8;
+const SKIN = 0.001;
 const GRAVITY = 30;
-const LOW_GRAVITY = 0.34;
-const WALK = 5.3;
+const AURA_GRAVITY_SCALE = 0.34;
+const WALK_SPEED = 5.3;
 const GLIDE_SPEED = 8.6;
-const GLIDE_FALL = 1.5;
-const JUMP_IN_AURA = 10.4;
-const JUMP_NORMAL = 7.8;
+const GLIDE_FALL_SPEED = 1.5;
+const JUMP_AURA = 10.4;
+const JUMP_PLAIN = 7.8;
 const TERMINAL_FALL = 46;
 
+export const EYE = 1.62;
+
+// The wing is four corner points, fanned into a canopy plus a line frame.
+const CANOPY_POINTS = [
+  -2.6, 0.22, -1.35,
+  0, 0.78, -2.9,
+  2.6, 0.22, -1.35,
+  0, 0.62, -1.1,
+];
+const CANOPY_COLORS = [
+  0.92, 0.48, 0.2,
+  0.99, 0.66, 0.32,
+  0.92, 0.48, 0.2,
+  1.0, 0.88, 0.66,
+];
+const CANOPY_TRIANGLES = [0, 1, 3, 1, 2, 3, 0, 3, 2];
+const FRAME_SEGMENTS = [
+  -2.6, 0.22, -1.35, 0, 0.78, -2.9,
+  0, 0.78, -2.9, 2.6, 0.22, -1.35,
+  2.6, 0.22, -1.35, 0, 0.62, -1.1,
+  0, 0.62, -1.1, -2.6, 0.22, -1.35,
+];
+
 function buildGlider() {
-  const geometry = new THREE.BufferGeometry();
-  const positions = new Float32Array([
-    -2.6, 0.22, -1.35,
-    0, 0.78, -2.9,
-    2.6, 0.22, -1.35,
-    0, 0.62, -1.1,
-  ]);
-  const colors = new Float32Array([
-    0.92, 0.48, 0.2,
-    0.99, 0.66, 0.32,
-    0.92, 0.48, 0.2,
-    1.0, 0.88, 0.66,
-  ]);
-  geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-  geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-  geometry.setIndex([0, 1, 3, 1, 2, 3, 0, 3, 2]);
-  const material = new THREE.MeshBasicMaterial({
-    vertexColors: true,
-    transparent: true,
-    opacity: 0.75,
-    side: THREE.DoubleSide,
-    depthWrite: false,
-  });
-  const canopy = new THREE.Mesh(geometry, material);
+  const canopyGeometry = new THREE.BufferGeometry();
+  canopyGeometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(CANOPY_POINTS), 3));
+  canopyGeometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(CANOPY_COLORS), 3));
+  canopyGeometry.setIndex(CANOPY_TRIANGLES);
+
+  const canopy = new THREE.Mesh(
+    canopyGeometry,
+    new THREE.MeshBasicMaterial({
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.75,
+      side: THREE.DoubleSide,
+      depthWrite: false,
+    }),
+  );
   canopy.frustumCulled = false;
   canopy.renderOrder = 3;
 
   const frame = new THREE.LineSegments(
-    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(new Float32Array([
-      -2.6, 0.22, -1.35, 0, 0.78, -2.9,
-      0, 0.78, -2.9, 2.6, 0.22, -1.35,
-      2.6, 0.22, -1.35, 0, 0.62, -1.1,
-      0, 0.62, -1.1, -2.6, 0.22, -1.35,
-    ]), 3)),
+    new THREE.BufferGeometry().setAttribute(
+      'position',
+      new THREE.BufferAttribute(new Float32Array(FRAME_SEGMENTS), 3),
+    ),
     new THREE.LineBasicMaterial({ color: 0x3a2418, transparent: true, opacity: 0.9 }),
   );
   frame.frustumCulled = false;
+
   const group = new THREE.Group();
   group.add(canopy, frame);
   group.visible = false;
   return group;
 }
 
+/** True when the body box intersects the unit cube of a voxel. */
+function bodyTouchesBlock(pos, x, y, z) {
+  return (
+    pos.x + HALF_WIDTH > x + 0.02 &&
+    pos.x - HALF_WIDTH < x + 0.98 &&
+    pos.y + BODY_HEIGHT > y + 0.02 &&
+    pos.y < y + 0.98 &&
+    pos.z + HALF_WIDTH > z + 0.02 &&
+    pos.z - HALF_WIDTH < z + 0.98
+  );
+}
+
+/** Walks the voxels the body box covers and reports the first solid one. */
+function bodyOverlapsWorld(world, pos) {
+  const x0 = Math.floor(pos.x - HALF_WIDTH + SKIN);
+  const x1 = Math.floor(pos.x + HALF_WIDTH - SKIN);
+  const y0 = Math.floor(pos.y + SKIN);
+  const y1 = Math.floor(pos.y + BODY_HEIGHT - SKIN);
+  const z0 = Math.floor(pos.z - HALF_WIDTH + SKIN);
+  const z1 = Math.floor(pos.z + HALF_WIDTH - SKIN);
+
+  for (let y = y0; y <= y1; y += 1) {
+    for (let z = z0; z <= z1; z += 1) {
+      for (let x = x0; x <= x1; x += 1) {
+        if (world.get(x, y, z) !== 0) return true;
+      }
+    }
+  }
+  return false;
+}
+
 export function createPlayer(world) {
   const pos = new THREE.Vector3();
   const vel = new THREE.Vector3();
   const glider = buildGlider();
+
+  /** Moves one axis by delta and lets the world stop the body at the contacted face. */
+  function slide(axis, delta) {
+    if (delta === 0) return false;
+    const previous = pos[axis];
+    pos[axis] += delta;
+    if (!bodyOverlapsWorld(world, pos)) return false;
+
+    if (axis === 'y') {
+      pos.y = delta > 0
+        ? Math.floor(pos.y + BODY_HEIGHT) - BODY_HEIGHT - SKIN
+        : Math.floor(pos.y) + 1 + SKIN;
+      if (delta < 0) player.onGround = true;
+      vel.y = 0;
+    } else {
+      pos[axis] = delta > 0
+        ? Math.floor(pos[axis] + HALF_WIDTH) - HALF_WIDTH - SKIN
+        : Math.floor(pos[axis] - HALF_WIDTH) + 1 + HALF_WIDTH + SKIN;
+      vel[axis] = 0;
+    }
+
+    if (bodyOverlapsWorld(world, pos)) {
+      pos[axis] = previous;
+      vel[axis] = 0;
+    }
+    return true;
+  }
 
   const player = {
     pos,
@@ -93,95 +163,45 @@ export function createPlayer(world) {
     },
 
     overlapsBlock(x, y, z) {
-      const minX = x + 0.02;
-      const maxX = x + 0.98;
-      const minY = y + 0.02;
-      const maxY = y + 0.98;
-      const minZ = z + 0.02;
-      const maxZ = z + 0.98;
-      return (
-        pos.x + HALF > minX &&
-        pos.x - HALF < maxX &&
-        pos.y + BODY > minY &&
-        pos.y < maxY &&
-        pos.z + HALF > minZ &&
-        pos.z - HALF < maxZ
-      );
+      return bodyTouchesBlock(pos, x, y, z);
     },
 
     collides() {
-      const x0 = Math.floor(pos.x - HALF + EPS);
-      const x1 = Math.floor(pos.x + HALF - EPS);
-      const y0 = Math.floor(pos.y + EPS);
-      const y1 = Math.floor(pos.y + BODY - EPS);
-      const z0 = Math.floor(pos.z - HALF + EPS);
-      const z1 = Math.floor(pos.z + HALF - EPS);
-      for (let y = y0; y <= y1; y += 1) {
-        for (let z = z0; z <= z1; z += 1) {
-          for (let x = x0; x <= x1; x += 1) {
-            if (world.get(x, y, z) !== 0) return true;
-          }
-        }
-      }
-      return false;
+      return bodyOverlapsWorld(world, pos);
     },
 
     moveAxis(axis, delta) {
-      if (delta === 0) return false;
-      const before = pos[axis];
-      pos[axis] += delta;
-      if (!player.collides()) return false;
-
-      if (axis === 'y') {
-        if (delta > 0) {
-          pos.y = Math.floor(pos.y + BODY) - BODY - EPS;
-        } else {
-          pos.y = Math.floor(pos.y) + 1 + EPS;
-          player.onGround = true;
-        }
-        vel.y = 0;
-      } else {
-        if (delta > 0) pos[axis] = Math.floor(pos[axis] + HALF) - HALF - EPS;
-        else pos[axis] = Math.floor(pos[axis] - HALF) + 1 + HALF + EPS;
-        vel[axis] = 0;
-      }
-      if (player.collides()) {
-        pos[axis] = before;
-        vel[axis] = 0;
-      }
-      return true;
+      return slide(axis, delta);
     },
 
     step(dt, input, allowJump) {
       player.inAura = world.lowGravityAt(pos.x, pos.y + 0.9, pos.z);
-      const g = GRAVITY * (player.inAura ? LOW_GRAVITY : 1);
+      const pull = GRAVITY * (player.inAura ? AURA_GRAVITY_SCALE : 1);
 
       if (allowJump && input.jumpPressed && player.onGround) {
-        vel.y = player.inAura ? JUMP_IN_AURA : JUMP_NORMAL;
+        vel.y = player.inAura ? JUMP_AURA : JUMP_PLAIN;
         player.onGround = false;
       }
       if (!player.onGround && input.jumpHeld && vel.y < 0.4) player.gliding = true;
       if (player.onGround) player.gliding = false;
 
+      // Heading: forward is -Z rotated by yaw, right is +X rotated by yaw.
       const sin = Math.sin(player.yaw);
       const cos = Math.cos(player.yaw);
-      const fx = -sin;
-      const fz = -cos;
-      const rx = cos;
-      const rz = -sin;
-      let wishX = fx * input.fwd + rx * input.strafe;
-      let wishZ = fz * input.fwd + rz * input.strafe;
+      let wishX = -sin * input.fwd + cos * input.strafe;
+      let wishZ = -cos * input.fwd - sin * input.strafe;
       const wishLen = Math.hypot(wishX, wishZ);
       if (wishLen > 1) {
         wishX /= wishLen;
         wishZ /= wishLen;
       }
-      const target = player.gliding ? GLIDE_SPEED : WALK;
-      const accel = player.onGround ? 55 : 20;
-      const blend = Math.min(1, accel * dt);
+
+      const topSpeed = player.gliding ? GLIDE_SPEED : WALK_SPEED;
+      const grip = player.onGround ? 55 : 20;
+      const blend = Math.min(1, grip * dt);
       if (wishLen > 0.05) {
-        vel.x += (wishX * target - vel.x) * blend;
-        vel.z += (wishZ * target - vel.z) * blend;
+        vel.x += (wishX * topSpeed - vel.x) * blend;
+        vel.z += (wishZ * topSpeed - vel.z) * blend;
       } else {
         const drag = player.onGround ? Math.min(1, 12 * dt) : Math.min(1, 1.4 * dt);
         vel.x -= vel.x * drag;
@@ -189,15 +209,15 @@ export function createPlayer(world) {
       }
 
       if (player.gliding) {
-        vel.y = Math.max(vel.y - g * 0.16 * dt, -GLIDE_FALL);
+        vel.y = Math.max(vel.y - pull * 0.16 * dt, -GLIDE_FALL_SPEED);
       } else {
-        vel.y = Math.max(vel.y - g * dt, -TERMINAL_FALL);
+        vel.y = Math.max(vel.y - pull * dt, -TERMINAL_FALL);
       }
 
       player.onGround = false;
-      player.moveAxis('x', vel.x * dt);
-      player.moveAxis('z', vel.z * dt);
-      player.moveAxis('y', vel.y * dt);
+      slide('x', vel.x * dt);
+      slide('z', vel.z * dt);
+      slide('y', vel.y * dt);
       if (player.gliding && player.onGround) player.gliding = false;
 
       if (player.onGround && wishLen > 0.05) player.walkPhase += dt * 9;

@@ -41,44 +41,72 @@ const domeFragment = /* glsl */ `
 
 const clamp01 = (v) => Math.max(0, Math.min(1, v));
 
+/** Stars scattered over the upper hemisphere, thinning toward the horizon. */
 function starField(count, radius, seed) {
   const rng = makeRng(seed);
-  const positions = new Float32Array(count * 3);
+  const points = new Float32Array(count * 3);
+
   for (let i = 0; i < count; i += 1) {
-    const u = rng() * 2 - 1;
-    const a = rng() * Math.PI * 2;
-    const s = Math.sqrt(1 - u * u);
-    positions[i * 3] = Math.cos(a) * s * radius;
-    positions[i * 3 + 1] = Math.abs(u) * radius * 0.92 + 6;
-    positions[i * 3 + 2] = Math.sin(a) * s * radius;
+    const up = rng() * 2 - 1;
+    const angle = rng() * Math.PI * 2;
+    const ring = Math.sqrt(1 - up * up);
+    points[i * 3] = Math.cos(angle) * ring * radius;
+    points[i * 3 + 1] = Math.abs(up) * radius * 0.92 + 6;
+    points[i * 3 + 2] = Math.sin(angle) * ring * radius;
   }
-  return positions;
+  return points;
 }
 
-const DAY = { zen: 0x2f6fc4, hor: 0xb6dcf0, sun: 0xfff4dc, amb: 0xc6d6e2 };
-const DUSK = { zen: 0x3d3a78, hor: 0xff8b55, sun: 0xffc38a, amb: 0xe0b49a };
-const NIGHT = { zen: 0x050b1e, hor: 0x16224a, sun: 0x9db9e8, amb: 0x46516e };
+const PALETTES = {
+  day: { zen: 0x2f6fc4, hor: 0xb6dcf0, sun: 0xfff4dc, amb: 0xc6d6e2 },
+  dusk: { zen: 0x3d3a78, hor: 0xff8b55, sun: 0xffc38a, amb: 0xe0b49a },
+  night: { zen: 0x050b1e, hor: 0x16224a, sun: 0x9db9e8, amb: 0x46516e },
+};
 
 // Palette colours are built once: the per-frame update only copies and lerps them.
-const asColors = (palette) => ({
-  zen: new THREE.Color(palette.zen),
-  hor: new THREE.Color(palette.hor),
-  sun: new THREE.Color(palette.sun),
-  amb: new THREE.Color(palette.amb),
-});
-const DAY_COLORS = asColors(DAY);
-const DUSK_COLORS = asColors(DUSK);
-const NIGHT_COLORS = asColors(NIGHT);
+function paletteColors(palette) {
+  return {
+    zen: new THREE.Color(palette.zen),
+    hor: new THREE.Color(palette.hor),
+    sun: new THREE.Color(palette.sun),
+    amb: new THREE.Color(palette.amb),
+  };
+}
+
+const DAY_COLORS = paletteColors(PALETTES.day);
+const DUSK_COLORS = paletteColors(PALETTES.dusk);
+const NIGHT_COLORS = paletteColors(PALETTES.night);
 const MOON_COOL = new THREE.Color(0x8fa8d8);
 const MOON_WARM = new THREE.Color(0xa9c2ee);
+
+function makeStars(count, radius, seed, color, size, rotationSpeed) {
+  const points = new THREE.Points(
+    new THREE.BufferGeometry().setAttribute(
+      'position',
+      new THREE.BufferAttribute(starField(count, radius, seed), 3),
+    ),
+    new THREE.PointsMaterial({
+      color,
+      size,
+      sizeAttenuation: false,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      fog: false,
+    }),
+  );
+  points.frustumCulled = false;
+  points.userData.spin = rotationSpeed;
+  return points;
+}
 
 export function createSky() {
   const group = new THREE.Group();
 
   const uniforms = {
-    uZenith: { value: new THREE.Color(NIGHT.zen) },
-    uHorizon: { value: new THREE.Color(NIGHT.hor) },
-    uSunColor: { value: new THREE.Color(NIGHT.sun) },
+    uZenith: { value: new THREE.Color(PALETTES.night.zen) },
+    uHorizon: { value: new THREE.Color(PALETTES.night.hor) },
+    uSunColor: { value: new THREE.Color(PALETTES.night.sun) },
     uSunDir: { value: new THREE.Vector3(0, -1, 0) },
     uWarm: { value: 0 },
     uNight: { value: 0 },
@@ -99,19 +127,9 @@ export function createSky() {
   dome.renderOrder = -10;
   group.add(dome);
 
-  const nearStars = new THREE.Points(
-    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starField(1100, 470, 0x57a1), 3)),
-    new THREE.PointsMaterial({ color: 0xdfeaff, size: 1.4, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }),
-  );
-  nearStars.frustumCulled = false;
-  group.add(nearStars);
-
-  const brightStars = new THREE.Points(
-    new THREE.BufferGeometry().setAttribute('position', new THREE.BufferAttribute(starField(70, 468, 0x9f01), 3)),
-    new THREE.PointsMaterial({ color: 0xffffff, size: 2.6, sizeAttenuation: false, transparent: true, opacity: 0, depthWrite: false, fog: false }),
-  );
-  brightStars.frustumCulled = false;
-  group.add(brightStars);
+  const nearStars = makeStars(1100, 470, 0x57a1, 0xdfeaff, 1.4, 0.004);
+  const brightStars = makeStars(70, 468, 0x9f01, 0xffffff, 2.6, 0.003);
+  group.add(nearStars, brightStars);
 
   const sunDir = new THREE.Vector3();
   const moonDir = new THREE.Vector3();
@@ -138,14 +156,16 @@ export function createSky() {
   };
 
   function update(phase, elapsed, camera) {
-    const angle = phase * Math.PI * 2;
-    sunDir.set(Math.cos(angle) * 0.96, Math.sin(angle), -0.3).normalize();
+    const orbit = phase * Math.PI * 2;
+    sunDir.set(Math.cos(orbit) * 0.96, Math.sin(orbit), -0.3).normalize();
     moonDir.copy(sunDir).multiplyScalar(-1);
+
     const elevation = sunDir.y;
     const dayness = clamp01((elevation + 0.1) / 0.48);
     const night = clamp01((-elevation + 0.02) / 0.3);
     const warm = clamp01(1 - Math.abs(elevation) / 0.36) * (1 - night * 0.5);
 
+    // Three palettes in a fixed order: night, then day by height, then dusk by warmth.
     zen.copy(NIGHT_COLORS.zen).lerp(DAY_COLORS.zen, dayness).lerp(DUSK_COLORS.zen, warm * 0.62);
     hor.copy(NIGHT_COLORS.hor).lerp(DAY_COLORS.hor, dayness).lerp(DUSK_COLORS.hor, warm * 0.88);
     sun.copy(NIGHT_COLORS.sun).lerp(DAY_COLORS.sun, dayness).lerp(DUSK_COLORS.sun, warm);
@@ -159,6 +179,7 @@ export function createSky() {
     uniforms.uWarm.value = warm;
     uniforms.uNight.value = night;
 
+    // Sunlight by day, a cool moon by night.
     if (elevation >= 0) {
       lightDir.copy(sunDir);
       sunColor.copy(sun);
@@ -168,6 +189,7 @@ export function createSky() {
       sunColor.copy(MOON_COOL).lerp(MOON_WARM, night);
       state.sunStrength = 0.36 + night * 0.22;
     }
+
     state.sunColor.copy(sunColor);
     state.ambient.copy(ambient);
     state.night = night;
@@ -177,8 +199,8 @@ export function createSky() {
     state.fogFar = 300 - night * 50;
 
     group.position.copy(camera.position);
-    nearStars.rotation.y = elapsed * 0.004;
-    brightStars.rotation.y = elapsed * 0.003;
+    nearStars.rotation.y = elapsed * nearStars.userData.spin;
+    brightStars.rotation.y = elapsed * brightStars.userData.spin;
     nearStars.material.opacity = night * 0.9;
     brightStars.material.opacity = night;
     return state;

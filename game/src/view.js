@@ -8,6 +8,9 @@ import { CHUNK } from './world.js';
 
 const FOG_NEAR = 95;
 const FOG_FAR = 310;
+const HIGHLIGHT_COLOR = 0xffffff;
+const CRYSTAL_COLOR = 0x9ff4ff;
+const HIGHLIGHT_SIZE = 1.006;
 
 const vertexShader = /* glsl */ `
   attribute float aShade;
@@ -66,8 +69,15 @@ const fragmentShader = /* glsl */ `
   }
 `;
 
+const chunkKeyOf = (cx, cz) => `${cx},${cz}`;
+const parseChunkKey = (key) => key.split(',').map(Number);
+
 export function createView(canvas, atlas) {
-  const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' });
+  const renderer = new THREE.WebGLRenderer({
+    canvas,
+    antialias: true,
+    powerPreference: 'high-performance',
+  });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.setClearColor(0x0a1424, 1);
@@ -101,7 +111,7 @@ export function createView(canvas, atlas) {
   scene.add(chunkGroup);
   const meshes = new Map();
 
-  function disposeMesh(key) {
+  function dropChunk(key) {
     const mesh = meshes.get(key);
     if (!mesh) return;
     chunkGroup.remove(mesh);
@@ -110,10 +120,12 @@ export function createView(canvas, atlas) {
   }
 
   function rebuildChunk(world, cx, cz) {
-    const key = `${cx},${cz}`;
-    disposeMesh(key);
+    const key = chunkKeyOf(cx, cz);
+    dropChunk(key);
+
     const geometry = buildChunkGeometry(world, cx, cz, atlas);
     if (!geometry) return;
+
     const mesh = new THREE.Mesh(geometry, material);
     mesh.position.set(cx * CHUNK, 0, cz * CHUNK);
     mesh.matrixAutoUpdate = false;
@@ -123,25 +135,28 @@ export function createView(canvas, atlas) {
     meshes.set(key, mesh);
   }
 
+  /** Drops every chunk mesh and rebuilds from the current world. */
   function buildWorld(world) {
-    [...meshes.keys()].forEach(disposeMesh);
-    world.filledChunks().forEach((key) => {
-      const [cx, cz] = key.split(',').map(Number);
-      rebuildChunk(world, cx, cz);
-    });
-  }
-
-  function sync(world) {
-    const dirty = world.takeDirty();
-    for (let i = 0; i < dirty.length; i += 1) {
-      const [cx, cz] = dirty[i].split(',').map(Number);
+    [...meshes.keys()].forEach(dropChunk);
+    for (const key of world.filledChunks()) {
+      const [cx, cz] = parseChunkKey(key);
       rebuildChunk(world, cx, cz);
     }
   }
 
-  const highlightGeometry = new THREE.EdgesGeometry(new THREE.BoxGeometry(1.006, 1.006, 1.006));
-  const highlightMaterial = new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.9 });
-  const highlight = new THREE.LineSegments(highlightGeometry, highlightMaterial);
+  /** Rebuilds only the chunks edited since the last call. */
+  function sync(world) {
+    const dirty = world.takeDirty();
+    for (let i = 0; i < dirty.length; i += 1) {
+      const [cx, cz] = parseChunkKey(dirty[i]);
+      rebuildChunk(world, cx, cz);
+    }
+  }
+
+  const highlight = new THREE.LineSegments(
+    new THREE.EdgesGeometry(new THREE.BoxGeometry(HIGHLIGHT_SIZE, HIGHLIGHT_SIZE, HIGHLIGHT_SIZE)),
+    new THREE.LineBasicMaterial({ color: HIGHLIGHT_COLOR, transparent: true, opacity: 0.9 }),
+  );
   highlight.visible = false;
   highlight.renderOrder = 2;
   scene.add(highlight);
@@ -152,7 +167,7 @@ export function createView(canvas, atlas) {
   function createGlow(texture) {
     const glowMaterial = new THREE.PointsMaterial({
       map: texture,
-      color: 0x9ff4ff,
+      color: CRYSTAL_COLOR,
       size: 3.4,
       transparent: true,
       opacity: 0,
@@ -166,22 +181,26 @@ export function createView(canvas, atlas) {
     return glowPoints;
   }
 
+  /** Refreshes the halo positions only when a crystal changed, then follows the night factor. */
   function updateGlow(world, night) {
     if (!glowPoints) return;
+
     if (glowVersion !== world.crystalVersion) {
       glowVersion = world.crystalVersion;
       const crystals = world.crystalPoints();
-      const positions = new Float32Array(crystals.length * 3);
-      crystals.forEach(([x, y, z], i) => {
-        positions[i * 3] = x + 0.5;
-        positions[i * 3 + 1] = y + 0.5;
-        positions[i * 3 + 2] = z + 0.5;
-      });
+      const centres = new Float32Array(crystals.length * 3);
+      for (let i = 0; i < crystals.length; i += 1) {
+        const [x, y, z] = crystals[i];
+        centres[i * 3] = x + 0.5;
+        centres[i * 3 + 1] = y + 0.5;
+        centres[i * 3 + 2] = z + 0.5;
+      }
       glowPoints.geometry.dispose();
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-      glowPoints.geometry = geo;
+      const geometry = new THREE.BufferGeometry();
+      geometry.setAttribute('position', new THREE.BufferAttribute(centres, 3));
+      glowPoints.geometry = geometry;
     }
+
     glowPoints.material.opacity = 0.06 + night * 0.78;
   }
 
@@ -205,14 +224,14 @@ export function createView(canvas, atlas) {
     }
     highlight.visible = true;
     highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-    highlightMaterial.color.setHex(hit.id === CRYSTAL ? 0x9ff4ff : 0xffffff);
+    highlight.material.color.setHex(hit.id === CRYSTAL ? CRYSTAL_COLOR : HIGHLIGHT_COLOR);
   }
 
   function resize() {
-    const w = window.innerWidth;
-    const h = window.innerHeight;
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
+    const width = window.innerWidth;
+    const height = window.innerHeight;
+    renderer.setSize(width, height, false);
+    camera.aspect = width / height;
     camera.updateProjectionMatrix();
   }
   window.addEventListener('resize', resize);

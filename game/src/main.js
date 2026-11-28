@@ -21,11 +21,17 @@ const DAY_LENGTH = 480;
 const START_PHASE = 0.34;
 const REACH = 6.4;
 const VOID_Y = -12;
-const params = new URLSearchParams(window.location.search);
-const shotName = params.get('shot');
-const isShot = Boolean(shotName);
-const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
-const seed = Number.isFinite(seedParam) ? seedParam : Math.floor(Math.random() * 1e9);
+const TITLE_ORBIT = 52;
+const TITLE_HEIGHT = 13;
+const MAX_STEP = 0.05;
+
+const query = new URLSearchParams(window.location.search);
+const shotMode = Boolean(query.get('shot'));
+const shotName = query.get('shot');
+const seedArg = Number.parseInt(query.get('seed') ?? '', 10);
+const seed = Number.isFinite(seedArg) ? seedArg : Math.floor(Math.random() * 1e9);
+
+// ---------------------------------------------------------------- construction
 
 const canvas = document.getElementById('game');
 const atlas = createAtlas();
@@ -53,17 +59,26 @@ hud.setShards(0);
 hud.setGravity(false);
 hud.setGliding(false);
 
-const tmpEye = new THREE.Vector3();
-const tmpDir = new THREE.Vector3();
-let last = performance.now();
+const aimEye = new THREE.Vector3();
+const aimDir = new THREE.Vector3();
+let lastFrame = performance.now();
 let visualTime = 0;
 let firstFrame = true;
 let shotFrames = 0;
 let wasGliding = false;
 
-const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 
-// ---------------------------------------------------------------- modes
+// ---------------------------------------------------------------- run state
+
+/** Puts the HUD back into the state a fresh run starts in. */
+function resetHud() {
+  hud.showHud(true);
+  hud.setShards(run.shards);
+  hud.setSlot(run.selected);
+  hud.setGravity(false);
+  hud.setGliding(false);
+}
 
 function onStart() {
   audio.enable();
@@ -86,25 +101,23 @@ function startRun(freshWorld) {
     player.spawn();
     hud.hideEnd();
   }
+
   run.phase = START_PHASE;
   audio.enable();
   input.clear();
   hud.showTitle(false);
   hud.showPause(false);
-  hud.showHud(true);
-  hud.setShards(run.shards);
-  hud.setSlot(run.selected);
-  hud.setGravity(false);
-  hud.setGliding(false);
+  resetHud();
   run.mode = 'play';
   wasGliding = false;
-  if (!isShot) {
+
+  if (!shotMode) {
     input.requestLock();
     hud.toast('Low gravity: jump high, hold Space in the air to glide', 3600);
   }
 }
 
-function onResume() {
+function resumeRun() {
   if (run.mode !== 'paused') return;
   input.clear();
   hud.showPause(false);
@@ -112,18 +125,26 @@ function onResume() {
   input.requestLock();
 }
 
+function onResume() {
+  resumeRun();
+}
+
 function onCanvasClick() {
   if (run.mode === 'play' && !input.isLocked()) input.requestLock();
 }
 
 function onLockChange(locked) {
-  if (isShot) return;
+  if (shotMode) return;
+
   if (locked) {
     if (run.mode === 'paused') {
       hud.showPause(false);
       run.mode = 'play';
     }
-  } else if (run.mode === 'play') {
+    return;
+  }
+
+  if (run.mode === 'play') {
     run.mode = 'paused';
     input.clear();
     hud.setGliding(false);
@@ -157,14 +178,18 @@ function lose(reason) {
 
 // ---------------------------------------------------------------- edits
 
+/** Removes the aimed block; a natural crystal pays a shard and may end the run. */
 function breakBlock(hit) {
   const id = world.get(hit.x, hit.y, hit.z);
   if (!id) return false;
-  const natural = id === CRYSTAL && world.isNaturalCrystal(hit.x, hit.y, hit.z);
+
+  const isShard = id === CRYSTAL && world.isNaturalCrystal(hit.x, hit.y, hit.z);
   if (!world.set(hit.x, hit.y, hit.z, 0)) return false;
+
   particles.burst(hit.x, hit.y, hit.z, BLOCKS[id].color);
   audio.breakBlock(id);
-  if (natural) {
+
+  if (isShard) {
     run.shards += 1;
     hud.setShards(run.shards);
     audio.shard();
@@ -177,45 +202,57 @@ function breakBlock(hit) {
   return true;
 }
 
+/** Places the selected hotbar block against the aimed face, never inside the player. */
 function placeBlock(hit) {
   const id = HOTBAR[run.selected];
   const x = hit.x + hit.nx;
   const y = hit.y + hit.ny;
   const z = hit.z + hit.nz;
+
   if (world.get(x, y, z) !== 0) return false;
   if (player.overlapsBlock(x, y, z)) return false;
   if (!world.set(x, y, z, id)) return false;
+
   particles.burst(x, y, z, BLOCKS[id].color, 4);
   audio.place();
   return true;
 }
 
-// ---------------------------------------------------------------- loop
+// ---------------------------------------------------------------- per mode
 
-function updateTitle(dt, time) {
+/** Title screen: a slow orbit around the home island, always looking back at it. */
+function updateTitle(time) {
   const home = world.islands[0];
   const angle = 0.66 + Math.sin(time * 0.05) * 0.12;
-  const radius = 52;
   view.camera.position.set(
-    home.x + Math.cos(angle) * radius,
-    home.y + 13 + Math.sin(time * 0.09) * 1.4,
-    home.z + Math.sin(angle) * radius,
+    home.x + Math.cos(angle) * TITLE_ORBIT,
+    home.y + TITLE_HEIGHT + Math.sin(time * 0.09) * 1.4,
+    home.z + Math.sin(angle) * TITLE_ORBIT,
   );
   view.camera.lookAt(home.x - 18, home.y + 8, home.z - 9);
 }
 
-function updatePlay(dt) {
-  const actions = input.consume();
+function turnCamera(actions) {
   player.yaw -= actions.lookX * 0.0023;
   player.pitch = clamp(player.pitch - actions.lookY * 0.0023, -1.5, 1.5);
+}
+
+function chooseSlot(actions) {
   if (actions.slot >= 0) {
     run.selected = actions.slot;
     hud.setSlot(run.selected);
   }
   if (actions.wheel) {
-    run.selected = (run.selected + actions.wheel + HOTBAR.length) % HOTBAR.length;
+    const total = HOTBAR.length;
+    run.selected = (run.selected + actions.wheel + total) % total;
     hud.setSlot(run.selected);
   }
+}
+
+function updatePlay(dt) {
+  const actions = input.consume();
+  turnCamera(actions);
+  chooseSlot(actions);
 
   player.update(dt, actions);
   if (player.gliding && !wasGliding) audio.glide();
@@ -227,9 +264,9 @@ function updatePlay(dt) {
   run.elapsed += dt;
   run.phase = (run.phase + dt / DAY_LENGTH) % 1;
 
-  player.eye(tmpEye);
-  view.camera.getWorldDirection(tmpDir);
-  const hit = world.raycast(tmpEye, tmpDir, REACH);
+  player.eye(aimEye);
+  view.camera.getWorldDirection(aimDir);
+  const hit = world.raycast(aimEye, aimDir, REACH);
   view.setHighlight(hit);
   if (actions.break && hit) breakBlock(hit);
   if (actions.place && hit) placeBlock(hit);
@@ -237,27 +274,36 @@ function updatePlay(dt) {
   if (player.pos.y < VOID_Y) lose('You fell into the endless sky.');
 }
 
+// ---------------------------------------------------------------- frames
+
 function frame(now) {
   requestAnimationFrame(frame);
-  const dt = Math.min((now - last) / 1000, 0.05);
-  last = now;
+
+  const dt = Math.min((now - lastFrame) / 1000, MAX_STEP);
+  lastFrame = now;
   visualTime += dt;
 
-  if (isShot) {
-    // staged scene: the camera and world are fixed, nothing simulates
-  } else if (run.mode === 'title') {
-    updateTitle(dt, visualTime);
-  } else if (run.mode === 'play') {
-    updatePlay(dt);
-  } else if (run.mode === 'paused') {
-    input.clear();
+  if (!shotMode) {
+    switch (run.mode) {
+      case 'title':
+        updateTitle(visualTime);
+        break;
+      case 'play':
+        updatePlay(dt);
+        break;
+      case 'paused':
+        input.clear();
+        break;
+      default:
+        break;
+    }
   }
 
   const skyState = sky.update(run.phase, visualTime, view.camera);
   view.applySky(skyState);
   view.setTime(visualTime);
-  clouds.update(isShot ? 0.016 : dt, skyState);
-  if (!isShot) particles.update(dt);
+  clouds.update(shotMode ? 0.016 : dt, skyState);
+  if (!shotMode) particles.update(dt);
   view.sync(world);
   view.updateGlow(world, skyState.night);
   view.render();
@@ -266,7 +312,8 @@ function frame(now) {
     hud.hideBoot();
     firstFrame = false;
   }
-  if (isShot && !window.__shotReady) {
+
+  if (shotMode && !window.__shotReady) {
     shotFrames += 1;
     if (shotFrames >= 2) window.__shotReady = true;
   }
@@ -295,7 +342,7 @@ const shotContext = {
   },
 };
 
-if (isShot) {
+if (shotMode) {
   hud.showTitle(false);
   hud.showHud(true);
   hud.setSlot(0);
@@ -304,14 +351,15 @@ if (isShot) {
   player.applyCamera(view.camera, 0);
 }
 
+/** Re-aims from the body and returns what the crosshair is on right now. */
 function aimHit() {
   player.applyCamera(view.camera, 0);
-  player.eye(tmpEye);
-  view.camera.getWorldDirection(tmpDir);
-  return world.raycast(tmpEye, tmpDir, REACH);
+  player.eye(aimEye);
+  view.camera.getWorldDirection(aimDir);
+  return world.raycast(aimEye, aimDir, REACH);
 }
 
-if (params.has('debug') || isShot) {
+if (query.has('debug') || shotMode) {
   window.__THREE = THREE;
   window.__debug = {
     run,
@@ -320,7 +368,12 @@ if (params.has('debug') || isShot) {
     view,
     hud,
     position: () => ({ x: player.pos.x, y: player.pos.y, z: player.pos.z }),
-    soul: () => ({ yaw: player.yaw, pitch: player.pitch, gliding: player.gliding, grounded: player.onGround }),
+    soul: () => ({
+      yaw: player.yaw,
+      pitch: player.pitch,
+      gliding: player.gliding,
+      grounded: player.onGround,
+    }),
     setPhase: (phase) => {
       run.phase = phase;
     },
