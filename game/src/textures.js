@@ -6,6 +6,9 @@ import { makeRng } from './random.js';
 const TILE = 32;
 const GRID = 4;
 const ATLAS = TILE * GRID;
+const TILE_GUTTER = 0.35;
+const CLOUD_SIZE = 256;
+const GLOW_SIZE = 128;
 
 function painter(ctx, rng) {
   return {
@@ -196,7 +199,7 @@ export function createAtlas() {
   texture.wrapS = THREE.ClampToEdgeWrapping;
   texture.wrapT = THREE.ClampToEdgeWrapping;
 
-  const inset = 0.35 / ATLAS;
+  const inset = TILE_GUTTER / ATLAS;
   function tileRect(index) {
     const col = index % GRID;
     const row = Math.floor(index / GRID);
@@ -236,7 +239,7 @@ function blob(ctx, x, y, r, alpha) {
 }
 
 export function createCloudTexture() {
-  const size = 256;
+  const size = CLOUD_SIZE;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;
@@ -260,7 +263,7 @@ export function createCloudTexture() {
 }
 
 export function createGlowTexture() {
-  const size = 128;
+  const size = GLOW_SIZE;
   const canvas = document.createElement('canvas');
   canvas.width = size;
   canvas.height = size;

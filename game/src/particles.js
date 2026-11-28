@@ -3,6 +3,8 @@
 import * as THREE from '../vendor/three.module.min.js';
 
 const MAX = 260;
+const PARTICLE_GRAVITY = 15;
+const HIDDEN_Y = -999;
 
 export function createParticles(scene) {
   const geometry = new THREE.BoxGeometry(0.16, 0.16, 0.16);
@@ -20,11 +22,11 @@ export function createParticles(scene) {
     parts.push({
       life: 0,
       maxLife: 1,
-      pos: new THREE.Vector3(0, -999, 0),
+      pos: new THREE.Vector3(0, HIDDEN_Y, 0),
       vel: new THREE.Vector3(),
       size: 1,
     });
-    dummy.position.set(0, -999, 0);
+    dummy.position.set(0, HIDDEN_Y, 0);
     dummy.scale.setScalar(0);
     dummy.updateMatrix();
     mesh.setMatrixAt(i, dummy.matrix);
@@ -61,14 +63,14 @@ export function createParticles(scene) {
       const p = parts[i];
       if (p.life > 0) {
         p.life -= dt;
-        p.vel.y -= 15 * dt;
+        p.vel.y -= PARTICLE_GRAVITY * dt;
         p.pos.addScaledVector(p.vel, dt);
         const k = Math.max(0, p.life / p.maxLife);
         dummy.position.copy(p.pos);
         dummy.rotation.set(p.life * 6, p.life * 4.5, 0);
         dummy.scale.setScalar(p.size * (0.35 + k * 0.65));
       } else {
-        dummy.position.set(0, -999, 0);
+        dummy.position.set(0, HIDDEN_Y, 0);
         dummy.scale.setScalar(0);
         dummy.rotation.set(0, 0, 0);
       }

@@ -10,6 +10,7 @@ export const MIN_CX = -8;
 export const MAX_CX = 7;
 const CHUNK_AREA = CHUNK * CHUNK * HEIGHT;
 const keyOf = (cx, cz) => `${cx},${cz}`;
+const blockKey = (x, y, z) => `${x},${y},${z}`;
 const idxOf = (x, z, y) => (y * CHUNK + z) * CHUNK + x;
 
 function makeChunk() {
@@ -95,7 +96,7 @@ export class World {
 
     if (prev === CRYSTAL || id === CRYSTAL) {
       this.crystalVersion += 1;
-      this.naturalCrystals.delete(`${x},${y},${z}`);
+      this.naturalCrystals.delete(blockKey(x, y, z));
     }
     this.markDirty(cx, cz);
     if (lx === 0) this.markDirty(cx - 1, cz);
@@ -176,8 +177,6 @@ export class World {
     this.islands.forEach((island) => this.growSpires(island, rng));
     this.islands.forEach((island) => this.hangCrystals(island, rng));
 
-    const home = this.islands[0];
-    home.aura = home.r * 1.6;
     this.islands.forEach((island) => {
       island.aura = island.r * 1.6;
     });
@@ -283,7 +282,7 @@ export class World {
 
   addNaturalCrystal(x, y, z) {
     this.rawSet(x, y, z, CRYSTAL);
-    if (this.get(x, y, z) === CRYSTAL) this.naturalCrystals.add(`${x},${y},${z}`);
+    if (this.get(x, y, z) === CRYSTAL) this.naturalCrystals.add(blockKey(x, y, z));
   }
 
   growSpires(island, rng) {
@@ -441,7 +440,7 @@ export class World {
   }
 
   isNaturalCrystal(x, y, z) {
-    return this.naturalCrystals.has(`${x},${y},${z}`);
+    return this.naturalCrystals.has(blockKey(x, y, z));
   }
 
   crystalPoints() {

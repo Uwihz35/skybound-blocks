@@ -2,7 +2,12 @@
 // sunlight, baked occlusion, crystal glow, distance fog), a block highlight, and one Points cloud of
 // crystal haloes. Chunks rebuild only when the world says a block changed.
 import * as THREE from '../vendor/three.module.min.js';
+import { CRYSTAL } from './blocks.js';
 import { buildChunkGeometry } from './mesher.js';
+import { CHUNK } from './world.js';
+
+const FOG_NEAR = 95;
+const FOG_FAR = 310;
 
 const vertexShader = /* glsl */ `
   attribute float aShade;
@@ -68,7 +73,7 @@ export function createView(canvas, atlas) {
   renderer.setClearColor(0x0a1424, 1);
 
   const scene = new THREE.Scene();
-  scene.fog = new THREE.Fog(0x9fc4dd, 95, 310);
+  scene.fog = new THREE.Fog(0x9fc4dd, FOG_NEAR, FOG_FAR);
 
   const camera = new THREE.PerspectiveCamera(74, window.innerWidth / window.innerHeight, 0.08, 900);
   scene.add(camera);
@@ -79,8 +84,8 @@ export function createView(canvas, atlas) {
     uSunColor: { value: new THREE.Color(0xfff1d8) },
     uAmbient: { value: new THREE.Color(0x8fa8c0) },
     uFogColor: { value: new THREE.Color(0x9fc4dd) },
-    uFogNear: { value: 95 },
-    uFogFar: { value: 310 },
+    uFogNear: { value: FOG_NEAR },
+    uFogFar: { value: FOG_FAR },
     uNight: { value: 0 },
     uTime: { value: 0 },
   };
@@ -110,7 +115,7 @@ export function createView(canvas, atlas) {
     const geometry = buildChunkGeometry(world, cx, cz, atlas);
     if (!geometry) return;
     const mesh = new THREE.Mesh(geometry, material);
-    mesh.position.set(cx * 16, 0, cz * 16);
+    mesh.position.set(cx * CHUNK, 0, cz * CHUNK);
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
     mesh.frustumCulled = true;
@@ -200,7 +205,7 @@ export function createView(canvas, atlas) {
     }
     highlight.visible = true;
     highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-    highlightMaterial.color.setHex(hit.id === 6 ? 0x9ff4ff : 0xffffff);
+    highlightMaterial.color.setHex(hit.id === CRYSTAL ? 0x9ff4ff : 0xffffff);
   }
 
   function resize() {

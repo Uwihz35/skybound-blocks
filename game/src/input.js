@@ -1,5 +1,7 @@
 // Keyboard and mouse, gathered once per frame: WASD, Space (jump and hold-to-glide), pointer-locked
 // look, left/right clicks, digits 1-6 and the wheel. Events only queue intents; the loop spends them.
+const HOTBAR_KEYS = 6;
+
 export function createInput(canvas, hooks = {}) {
   const keys = new Set();
   let lookX = 0;
@@ -18,7 +20,7 @@ export function createInput(canvas, hooks = {}) {
     if (movementKeys.has(event.code)) event.preventDefault();
     if (event.code.startsWith('Digit')) {
       const n = Number(event.code.slice(5));
-      if (n >= 1 && n <= 6) slotQueued = n - 1;
+      if (n >= 1 && n <= HOTBAR_KEYS) slotQueued = n - 1;
     }
     keys.add(event.code);
   }

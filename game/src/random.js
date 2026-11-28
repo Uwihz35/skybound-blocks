@@ -36,12 +36,14 @@ export function makeNoise2(seed) {
   };
 }
 
-/** Two octaves of value noise, still in [0, 1]. */
+/** Up to three octaves of value noise, still in [0, 1]. */
 export function makeFbm2(seed, octaves = 3) {
-  const n1 = makeNoise2(seed);
-  const n2 = makeNoise2(seed ^ 0x9e3779b9);
-  const n3 = makeNoise2(seed ^ 0x85ebca6b);
-  const layers = [n1, n2, n3].slice(0, octaves);
+  const count = Math.max(1, Math.min(3, octaves));
+  const layers = [
+    makeNoise2(seed),
+    makeNoise2(seed ^ 0x9e3779b9),
+    makeNoise2(seed ^ 0x85ebca6b),
+  ].slice(0, count);
   return function fbm(x, z) {
     let sum = 0;
     let amp = 0.5;

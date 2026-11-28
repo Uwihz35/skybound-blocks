@@ -23,6 +23,11 @@ export const BLOCKS = {
 export const HOTBAR = [GRASS, DIRT, STONE, WOOD, LEAVES, CRYSTAL];
 export const SHARD_GOAL = 12;
 
+/** Display name for a block id, safe for ids that are not in the table (such as AIR). */
+export function blockName(id) {
+  return BLOCKS[id]?.name ?? '';
+}
+
 export function tileFor(id, face) {
   const block = BLOCKS[id];
   if (!block) return 0;

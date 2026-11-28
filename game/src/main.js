@@ -19,6 +19,8 @@ import { stageShot } from './shots.js';
 
 const DAY_LENGTH = 480;
 const START_PHASE = 0.34;
+const REACH = 6.4;
+const VOID_Y = -12;
 const params = new URLSearchParams(window.location.search);
 const shotName = params.get('shot');
 const isShot = Boolean(shotName);
@@ -211,7 +213,7 @@ function updatePlay(dt) {
     hud.setSlot(run.selected);
   }
   if (actions.wheel) {
-    run.selected = (run.selected + actions.wheel + 6) % 6;
+    run.selected = (run.selected + actions.wheel + HOTBAR.length) % HOTBAR.length;
     hud.setSlot(run.selected);
   }
 
@@ -227,12 +229,12 @@ function updatePlay(dt) {
 
   player.eye(tmpEye);
   view.camera.getWorldDirection(tmpDir);
-  const hit = world.raycast(tmpEye, tmpDir, 6.4);
+  const hit = world.raycast(tmpEye, tmpDir, REACH);
   view.setHighlight(hit);
   if (actions.break && hit) breakBlock(hit);
   if (actions.place && hit) placeBlock(hit);
 
-  if (player.pos.y < -12) lose('You fell into the endless sky.');
+  if (player.pos.y < VOID_Y) lose('You fell into the endless sky.');
 }
 
 function frame(now) {
@@ -306,7 +308,7 @@ function aimHit() {
   player.applyCamera(view.camera, 0);
   player.eye(tmpEye);
   view.camera.getWorldDirection(tmpDir);
-  return world.raycast(tmpEye, tmpDir, 6.4);
+  return world.raycast(tmpEye, tmpDir, REACH);
 }
 
 if (params.has('debug') || isShot) {

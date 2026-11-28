@@ -5,6 +5,9 @@ import * as THREE from '../vendor/three.module.min.js';
 const DAY_CLOUD = new THREE.Color(0xf3f7ff);
 const NIGHT_CLOUD = new THREE.Color(0x28344f);
 const DUSK_CLOUD = new THREE.Color(0xffb185);
+const DRIFT_WRAP = 240;
+const BASE_OPACITY = 0.75;
+const DAY_OPACITY = 0.3;
 
 export function createClouds(texture) {
   const group = new THREE.Group();
@@ -43,10 +46,10 @@ export function createClouds(texture) {
     tint.copy(NIGHT_CLOUD).lerp(DAY_CLOUD, sky.dayness).lerp(DUSK_CLOUD, sky.warm * 0.55);
     layers.forEach(({ plane, material, spec }) => {
       plane.position.x += spec.speed * dt;
-      if (plane.position.x > 240) plane.position.x = -240;
-      if (plane.position.x < -240) plane.position.x = 240;
+      if (plane.position.x > DRIFT_WRAP) plane.position.x = -DRIFT_WRAP;
+      if (plane.position.x < -DRIFT_WRAP) plane.position.x = DRIFT_WRAP;
       material.color.copy(tint);
-      material.opacity = spec.opacity * (0.75 + sky.dayness * 0.3);
+      material.opacity = spec.opacity * (BASE_OPACITY + sky.dayness * DAY_OPACITY);
     });
   }
 

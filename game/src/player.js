@@ -5,13 +5,16 @@ import * as THREE from '../vendor/three.module.min.js';
 
 const HALF = 0.3;
 const BODY = 1.8;
-const EYE = 1.62;
+export const EYE = 1.62;
 const EPS = 0.001;
 const GRAVITY = 30;
 const LOW_GRAVITY = 0.34;
 const WALK = 5.3;
 const GLIDE_SPEED = 8.6;
 const GLIDE_FALL = 1.5;
+const JUMP_IN_AURA = 10.4;
+const JUMP_NORMAL = 7.8;
+const TERMINAL_FALL = 46;
 
 function buildGlider() {
   const geometry = new THREE.BufferGeometry();
@@ -154,7 +157,7 @@ export function createPlayer(world) {
       const g = GRAVITY * (player.inAura ? LOW_GRAVITY : 1);
 
       if (allowJump && input.jumpPressed && player.onGround) {
-        vel.y = player.inAura ? 10.4 : 7.8;
+        vel.y = player.inAura ? JUMP_IN_AURA : JUMP_NORMAL;
         player.onGround = false;
       }
       if (!player.onGround && input.jumpHeld && vel.y < 0.4) player.gliding = true;
@@ -188,7 +191,7 @@ export function createPlayer(world) {
       if (player.gliding) {
         vel.y = Math.max(vel.y - g * 0.16 * dt, -GLIDE_FALL);
       } else {
-        vel.y = Math.max(vel.y - g * dt, -46);
+        vel.y = Math.max(vel.y - g * dt, -TERMINAL_FALL);
       }
 
       player.onGround = false;

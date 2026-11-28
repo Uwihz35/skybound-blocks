@@ -1,6 +1,6 @@
 // The flat layer over the world: hotbar swatches painted from the atlas, shard pips, low-gravity and
 // gliding tags, toasts, and the title, pause and end screens. Buttons call back into the game loop.
-import { BLOCKS, HOTBAR, SHARD_GOAL } from './blocks.js';
+import { BLOCKS, blockName, HOTBAR, SHARD_GOAL } from './blocks.js';
 
 function formatTime(seconds) {
   const s = Math.max(0, Math.floor(seconds));
@@ -55,11 +55,12 @@ export function createHud(atlas, handlers = {}) {
     setSlot(index) {
       slots.forEach((slot, i) => slot.classList.toggle('sel', i === index));
       const id = HOTBAR[index];
-      selectedName.textContent = id ? BLOCKS[id].name : '';
+      selectedName.textContent = id ? blockName(id) : '';
     },
     setShards(count) {
-      shardCount.textContent = String(count);
-      pipEls.forEach((pip, i) => pip.classList.toggle('on', i < count));
+      const shown = Math.max(0, Math.min(SHARD_GOAL, count));
+      shardCount.textContent = String(shown);
+      pipEls.forEach((pip, i) => pip.classList.toggle('on', i < shown));
     },
     setGravity(low) {
       gravityTag.classList.toggle('on', Boolean(low));

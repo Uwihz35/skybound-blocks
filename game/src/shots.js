@@ -1,10 +1,11 @@
 // The four screenshot scenes behind ?shot=sunset|build|glide|night. Each one places the real player
 // and camera, and the build scene edits the real voxel world and throws real block chips, so every
 // capture is a render of the game's own code rather than a posed painting.
-import { BLOCKS, CRYSTAL, DIRT, GRASS, STONE, WOOD } from './blocks.js';
+import { AIR, BLOCKS, CRYSTAL, DIRT, GRASS, STONE, WOOD } from './blocks.js';
+import { EYE } from './player.js';
 
 function lookAt(player, x, y, z) {
-  const eyeY = player.pos.y + 1.62;
+  const eyeY = player.pos.y + EYE;
   const dx = x - player.pos.x;
   const dy = y - eyeY;
   const dz = z - player.pos.z;
@@ -17,7 +18,7 @@ function isGrassSpot(world, x, z) {
   const h = world.surfaceHeight(x, z);
   if (h < 1) return null;
   if (world.get(x, h, z) !== GRASS) return null;
-  if (world.get(x, h + 1, z) !== 0 || world.get(x, h + 2, z) !== 0) return null;
+  if (world.get(x, h + 1, z) !== AIR || world.get(x, h + 2, z) !== AIR) return null;
   return { x, y: h + 1, z };
 }
 
@@ -40,7 +41,7 @@ function blockedAhead(world, spot, dirX, dirZ, len) {
     const x = Math.round(spot.x + dirX * d);
     const z = Math.round(spot.z + dirZ * d);
     for (let dy = 0; dy <= 3; dy += 1) {
-      if (world.get(x, spot.y + dy, z) !== 0) blocked += 1;
+      if (world.get(x, spot.y + dy, z) !== AIR) blocked += 1;
     }
   }
   return blocked;
@@ -97,7 +98,7 @@ export function stageShot(name, ctx) {
     const by = spot.y;
     for (let dx = -3; dx <= 3; dx += 1) {
       for (let dz = -5; dz <= 4; dz += 1) {
-        for (let dy = 0; dy <= 4; dy += 1) world.set(bx + dx, by + dy, bz + dz, 0);
+        for (let dy = 0; dy <= 4; dy += 1) world.set(bx + dx, by + dy, bz + dz, AIR);
       }
     }
 
@@ -111,7 +112,7 @@ export function stageShot(name, ctx) {
     world.set(bx + 2, by + 1, bz - 3, CRYSTAL);
     world.set(bx - 2, by, bz - 2, DIRT);
     world.set(bx - 1, by + 2, bz - 3, WOOD);
-    world.set(bx - 1, by + 1, bz - 3, 0);
+    world.set(bx - 1, by + 1, bz - 3, AIR);
     particles.burst(bx - 1, by + 1, bz - 3, BLOCKS[WOOD].color, 20);
 
     stand(player, { x: bx, y: by, z: bz + 2 });

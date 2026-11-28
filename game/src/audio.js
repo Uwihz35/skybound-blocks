@@ -1,6 +1,10 @@
 // All sound is synthesised, no files: quiet thuds for blocks, a glassy chime for crystal shards, a
 // wind hush when the glider opens, and short chords for winning or falling. Created on the first
 // click so the browser allows audio.
+import { CRYSTAL, STONE, WOOD } from './blocks.js';
+
+const MASTER_GAIN = 0.55;
+
 export function createAudio() {
   let ctx = null;
   let master = null;
@@ -12,7 +16,7 @@ export function createAudio() {
       if (!AC) return null;
       ctx = new AC();
       master = ctx.createGain();
-      master.gain.value = 0.55;
+      master.gain.value = MASTER_GAIN;
       master.connect(ctx.destination);
     }
     if (ctx.state === 'suspended') ctx.resume();
@@ -62,13 +66,13 @@ export function createAudio() {
   return {
     enable,
     breakBlock(id) {
-      if (id === 6) {
+      if (id === CRYSTAL) {
         tone(1320, 1980, 0.24, 'triangle', 0.045);
         tone(880, 1320, 0.32, 'sine', 0.03, 0.02);
-      } else if (id === 3) {
+      } else if (id === STONE) {
         hiss(0.16, 0.09, 1400);
         tone(150, 90, 0.12, 'square', 0.03);
-      } else if (id === 4) {
+      } else if (id === WOOD) {
         tone(190, 120, 0.11, 'triangle', 0.055);
         hiss(0.1, 0.035, 900);
       } else {

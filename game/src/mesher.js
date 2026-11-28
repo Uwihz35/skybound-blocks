@@ -24,6 +24,7 @@ const CORNERS = [
 ];
 
 const AO_STEPS = [0.58, 0.72, 0.86, 1.0];
+const MAX_U16_VERTICES = 65535;
 const indexAt = (lx, lz, y) => (y * CHUNK + lz) * CHUNK + lx;
 
 export function buildChunkGeometry(world, cx, cz, atlas) {
@@ -102,7 +103,7 @@ export function buildChunkGeometry(world, cx, cz, atlas) {
   geometry.setAttribute('aShade', new THREE.BufferAttribute(new Float32Array(shades), 1));
   geometry.setAttribute('aGlow', new THREE.BufferAttribute(new Float32Array(glows), 1));
   geometry.setIndex(
-    positions.length / 3 > 65535
+    positions.length / 3 > MAX_U16_VERTICES
       ? new THREE.BufferAttribute(new Uint32Array(indices), 1)
       : new THREE.BufferAttribute(new Uint16Array(indices), 1),
   );
