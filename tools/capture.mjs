@@ -1,400 +1,490 @@
-// Development tool (not shipped in game/): drives desktop Chrome over the DevTools protocol to
-// play-test Skybound Blocks and save real screenshots. Needs only Node 22+ and Chrome.
+// Development harness (not shipped inside game/). It drives desktop Chrome through the DevTools
+// protocol to play Skybound Blocks and save real screenshots.
 //
-//   node tools/capture.mjs shots     # write screenshots/*.jpg from the staged scenes
-//   node tools/capture.mjs smoke     # start, move, jump, glide, break, place, lose, win, restart
+//   node tools/capture.mjs shots    # write screenshots/*.jpg from the staged scenes
+//   node tools/capture.mjs smoke    # boot, walk, jump, glide, break, place, lose, win, restart
 //   node tools/capture.mjs all
+//
+// Start the game first with `node serve.ts` (or set GAME_URL). Requires Node 22+ and Chrome.
+// CHROME_PATH overrides the browser location; HEADFUL=1 shows the window and enables the real
+// pointer-lock check.
+
 import { spawn } from 'node:child_process';
-import { mkdirSync, writeFileSync, statSync } from 'node:fs';
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const CHROME = process.env.CHROME_PATH ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
-const PORT = 9333;
 const BASE = process.env.GAME_URL ?? 'http://localhost:8080';
-const ROOT = new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1');
-const SHOTS = join(ROOT, 'screenshots');
-const WIDTH = 1280;
-const HEIGHT = 720;
+const DEBUG_PORT = 9333;
+const VIEWPORT = { width: 1280, height: 720 };
+const HEADFUL = process.env.HEADFUL === '1';
+const SCREENSHOT_DIR = join(new URL('..', import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'), 'screenshots');
+const SCREENSHOT_CAP = 262144;
+
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-class CDP {
-  constructor(ws) {
-    this.ws = ws;
-    this.nextId = 1;
-    this.pending = new Map();
-    this.listeners = new Map();
-    ws.addEventListener('message', (event) => {
-      const msg = JSON.parse(event.data);
-      if (msg.id) {
-        const entry = this.pending.get(msg.id);
-        if (entry) {
-          this.pending.delete(msg.id);
-          if (msg.error) entry.reject(new Error(`${msg.error.message} (${msg.error.code})`));
-          else entry.resolve(msg.result);
-        }
-      } else if (msg.method) {
-        (this.listeners.get(msg.method) ?? []).forEach((fn) => fn(msg.params));
+/** Minimal DevTools-protocol client over the browser's WebSocket. */
+class Devtools {
+  constructor(socket) {
+    this.socket = socket;
+    this.lastId = 0;
+    this.waiting = new Map();
+    this.subscribers = new Map();
+
+    socket.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data);
+
+      if (typeof message.id === 'number') {
+        const pending = this.waiting.get(message.id);
+        if (pending === undefined) return;
+        this.waiting.delete(message.id);
+        if (message.error) pending.reject(new Error(`${message.error.message} (${message.error.code})`));
+        else pending.resolve(message.result);
+        return;
+      }
+
+      if (typeof message.method === 'string') {
+        for (const listener of this.subscribers.get(message.method) ?? []) listener(message.params);
       }
     });
   }
 
   send(method, params = {}) {
     return new Promise((resolve, reject) => {
-      const id = this.nextId++;
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
+      const id = this.lastId + 1;
+      this.lastId = id;
+      this.waiting.set(id, { resolve, reject });
+      this.socket.send(JSON.stringify({ id, method, params }));
     });
   }
 
-  on(method, fn) {
-    if (!this.listeners.has(method)) this.listeners.set(method, []);
-    this.listeners.get(method).push(fn);
+  on(method, listener) {
+    if (!this.subscribers.has(method)) this.subscribers.set(method, []);
+    this.subscribers.get(method).push(listener);
   }
 }
 
 async function launchChrome() {
-  const profile = join(tmpdir(), `skybound-chrome-${Date.now()}`);
+  const profile = join(tmpdir(), `skybound-capture-${Date.now()}`);
   mkdirSync(profile, { recursive: true });
-  const headful = process.env.HEADFUL === '1';
+
   const args = [
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${profile}`,
     '--no-first-run',
     '--no-default-browser-check',
     '--hide-scrollbars',
     '--mute-audio',
     '--force-device-scale-factor=1',
-    `--window-size=${WIDTH},${HEIGHT}`,
+    `--window-size=${VIEWPORT.width},${VIEWPORT.height}`,
     '--enable-unsafe-swiftshader',
   ];
-  if (headful) args.push('--window-position=40,40');
-  else args.push('--headless=new');
+  args.push(HEADFUL ? '--window-position=40,40' : '--headless=new');
   args.push('about:blank');
+
   const chrome = spawn(CHROME, args, { stdio: 'ignore' });
 
-  for (let i = 0; i < 80; i += 1) {
+  for (let attempt = 0; attempt < 80; attempt += 1) {
     try {
-      const res = await fetch(`http://127.0.0.1:${PORT}/json/list`);
-      if (res.ok) {
-        const pages = await res.json();
-        const page = pages.find((p) => p.type === 'page');
-        if (page) return { chrome, page };
+      const response = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/list`);
+      if (response.ok) {
+        const targets = await response.json();
+        const page = targets.find((target) => target.type === 'page');
+        if (page !== undefined) return { chrome, page };
       }
     } catch {
-      /* not up yet */
+      // Debug port not open yet.
     }
     await sleep(250);
   }
-  throw new Error('Chrome did not open its debug port');
+  throw new Error('Chrome never opened its DevTools port');
 }
 
-async function connect(page) {
-  const ws = new WebSocket(page.webSocketDebuggerUrl);
+async function attach(page) {
+  const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
-    ws.addEventListener('open', resolve, { once: true });
-    ws.addEventListener('error', reject, { once: true });
+    socket.addEventListener('open', resolve, { once: true });
+    socket.addEventListener('error', reject, { once: true });
   });
-  return new CDP(ws);
+  return new Devtools(socket);
 }
 
-function watchErrors(cdp) {
-  const errors = [];
-  cdp.on('Runtime.exceptionThrown', (event) => {
-    const d = event.exceptionDetails;
-    const stack = d.stackTrace?.callFrames?.[0];
-    errors.push(`EXCEPTION ${d.text} ${d.exception?.description ?? ''} ${stack ? `at ${stack.url}:${stack.lineNumber}` : ''}`);
+/** Collects page errors, error/warning console calls and error-level log entries. */
+function watchForErrors(devtools) {
+  const problems = [];
+
+  devtools.on('Runtime.exceptionThrown', (params) => {
+    const detail = params.exceptionDetails;
+    const frame = detail.stackTrace?.callFrames?.[0];
+    problems.push(`EXCEPTION ${detail.text} ${detail.exception?.description ?? ''} ${frame ? `at ${frame.url}:${frame.lineNumber}` : ''}`.trim());
   });
-  cdp.on('Runtime.consoleAPICalled', (event) => {
-    if (event.type !== 'error' && event.type !== 'warning') return;
-    const text = event.args.map((arg) => arg.value ?? arg.description ?? '').join(' ');
-    errors.push(`${event.type.toUpperCase()} ${text}`);
+
+  devtools.on('Runtime.consoleAPICalled', (params) => {
+    if (params.type !== 'error' && params.type !== 'warning') return;
+    const text = params.args.map((arg) => arg.value ?? arg.description ?? '').join(' ');
+    problems.push(`${params.type.toUpperCase()} ${text}`);
   });
-  cdp.on('Log.entryAdded', (event) => {
-    if (event.entry.level === 'error') errors.push(`LOG ${event.entry.text}`);
+
+  devtools.on('Log.entryAdded', (params) => {
+    if (params.entry.level === 'error') problems.push(`LOG ${params.entry.text}`);
   });
-  return errors;
+
+  return problems;
 }
 
-async function evaluate(cdp, expression, timeout = 15000) {
-  const result = await cdp.send('Runtime.evaluate', {
+async function evaluate(devtools, expression) {
+  const result = await devtools.send('Runtime.evaluate', {
     expression,
     returnByValue: true,
     awaitPromise: true,
   });
+
   if (result.exceptionDetails) {
-    throw new Error(`evaluate failed: ${result.exceptionDetails.text} ${result.exceptionDetails.exception?.description ?? ''}`);
+    const description = result.exceptionDetails.exception?.description ?? result.exceptionDetails.text;
+    throw new Error(`evaluate failed: ${description}`);
   }
   return result.result.value;
 }
 
-async function waitFor(cdp, expression, timeout = 25000) {
+async function waitFor(devtools, expression, timeout = 30000) {
   const started = Date.now();
   while (Date.now() - started < timeout) {
-    if (await evaluate(cdp, expression)) return true;
+    if (await evaluate(devtools, expression)) return;
     await sleep(150);
   }
   throw new Error(`timed out waiting for ${expression}`);
 }
 
-async function openPage(cdp, url) {
-  await cdp.send('Page.navigate', { url });
+async function open(devtools, url) {
+  await devtools.send('Page.navigate', { url });
   await sleep(600);
 }
 
-async function lookAndHit(cdp) {
-  await evaluate(cdp, `(() => {
-    const d = window.__debug;
-    d.player.applyCamera(d.view.camera, 0);
-    return true;
-  })()`);
-}
-
-async function capture(cdp, out) {
-  const result = await cdp.send('Page.captureScreenshot', {
+async function saveScreenshot(devtools, file) {
+  const shot = await devtools.send('Page.captureScreenshot', {
     format: 'jpeg',
     quality: 82,
     fromSurface: true,
-    clip: { x: 0, y: 0, width: WIDTH, height: HEIGHT, scale: 1 },
+    clip: { x: 0, y: 0, width: VIEWPORT.width, height: VIEWPORT.height, scale: 1 },
   });
-  writeFileSync(out, Buffer.from(result.data, 'base64'));
-  return statSync(out).size;
+
+  writeFileSync(file, Buffer.from(shot.data, 'base64'));
+  const bytes = statSync(file).size;
+  console.log(`saved ${file} (${(bytes / 1024).toFixed(0)} KiB)`);
+  if (bytes > SCREENSHOT_CAP) console.log(`  WARNING: over the ${SCREENSHOT_CAP}-byte screenshot cap`);
+  return bytes;
 }
 
-async function shoot(cdp, name, url, out) {
-  await openPage(cdp, url);
-  await waitFor(cdp, 'window.__shotReady === true', 30000);
+async function stagedShot(devtools, scene, file) {
+  await open(devtools, `${BASE}/?shot=${scene}&seed=7`);
+  await waitFor(devtools, 'window.__shotReady === true');
   await sleep(350);
-  const size = await capture(cdp, out);
-  console.log(`shot ${name}: ${out} (${(size / 1024).toFixed(0)} KiB)`);
-  if (size > 262144) console.log(`  WARNING: ${name} is over the 256 KiB screenshot cap`);
-  return size;
+  await saveScreenshot(devtools, file);
 }
 
-async function focusPage(cdp) {
-  await cdp.send('Page.bringToFront');
-  await cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
-}
-
-async function clickElement(cdp, selector) {
-  const rect = await evaluate(
-    cdp,
-    `(() => { const r = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`,
-  );
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
-  await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: rect.x, y: rect.y, button: 'left', clickCount: 1 });
-}
-
-async function key(cdp, type, code, keyName) {
-  await cdp.send('Input.dispatchKeyEvent', {
+async function pressKey(devtools, type, code, keyName) {
+  const virtualKey = keyName.length === 1 ? keyName.toUpperCase().charCodeAt(0) : 32;
+  await devtools.send('Input.dispatchKeyEvent', {
     type,
     code,
     key: keyName,
-    windowsVirtualKeyCode: keyName.length === 1 ? keyName.toUpperCase().charCodeAt(0) : 32,
+    windowsVirtualKeyCode: virtualKey,
   });
 }
 
-async function smoke(cdp) {
-  const problems = [];
-  const check = (ok, label, detail = '') => {
-    console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail ? ` — ${detail}` : ''}`);
-    if (!ok) problems.push(label);
-  };
+async function clickCenter(devtools, button) {
+  const point = { x: VIEWPORT.width / 2, y: VIEWPORT.height / 2 };
+  await devtools.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', ...point, button, clickCount: 1,
+  });
+  await devtools.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', ...point, button, clickCount: 1,
+  });
+}
 
-  await openPage(cdp, `${BASE}/?debug=1&seed=7`);
-  await waitFor(cdp, '!!window.__debug && document.getElementById("boot").classList.contains("hidden")', 30000);
-  check(true, 'page boots and hides the loading screen');
-  check(await evaluate(cdp, 'window.__debug.run.mode === "title"'), 'starts on the title screen');
-  check(await evaluate(cdp, 'document.getElementById("title").classList.contains("hidden") === false'), 'title overlay is visible');
+async function clickSelector(devtools, selector) {
+  const point = await evaluate(
+    devtools,
+    `(() => {
+      const rect = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`,
+  );
 
-  await focusPage(cdp);
-  await clickElement(cdp, '#start-btn');
+  await devtools.send('Input.dispatchMouseEvent', {
+    type: 'mousePressed', x: point.x, y: point.y, button: 'left', clickCount: 1,
+  });
+  await devtools.send('Input.dispatchMouseEvent', {
+    type: 'mouseReleased', x: point.x, y: point.y, button: 'left', clickCount: 1,
+  });
+}
+
+async function focusPage(devtools) {
+  await devtools.send('Page.bringToFront');
+  await devtools.send('Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+}
+
+/** The scripted play-test. Returns the list of failed check labels. */
+async function smoke(devtools) {
+  const failures = [];
+
+  function check(ok, label, detail = '') {
+    console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${detail === '' ? '' : ` — ${detail}`}`);
+    if (!ok) failures.push(label);
+  }
+
+  await open(devtools, `${BASE}/?debug=1&seed=7`);
+  await waitFor(
+    devtools,
+    '!!window.__debug && document.getElementById("boot").classList.contains("hidden")',
+  );
+
+  check(true, 'loads and hides the loading screen');
+  check(await evaluate(devtools, 'window.__debug.run.mode === "title"'), 'opens on the title screen');
+  check(
+    await evaluate(devtools, '!document.getElementById("title").classList.contains("hidden")'),
+    'title overlay is visible',
+  );
+
+  await focusPage(devtools);
+  await clickSelector(devtools, '#start-btn');
   await sleep(900);
-  check(await evaluate(cdp, 'window.__debug.run.mode === "play"'), 'start button enters play');
-  console.log(`INFO  focus=${await evaluate(cdp, 'document.hasFocus()')} activation=${await evaluate(cdp, 'navigator.userActivation?.isActive ?? "n/a"')} attempts=${await evaluate(cdp, 'window.__lockAttempts ?? 0')} error=${await evaluate(cdp, 'window.__lockError ?? "none"')}`);
-  check(await evaluate(cdp, 'document.getElementById("hud").classList.contains("hidden") === false'), 'HUD is visible');
-  check(await evaluate(cdp, 'document.getElementById("title").classList.contains("hidden")'), 'title screen is hidden');
-  const locked = await evaluate(cdp, 'document.pointerLockElement === document.getElementById("game")');
-  console.log(`INFO  pointer lock engaged: ${locked}`);
-  if (process.env.HEADFUL === '1') check(locked, 'clicking Start engages pointer lock');
 
-  const spawn = await evaluate(cdp, 'window.__debug.position()');
-  check(spawn.y > 0, 'player spawned in the sky', `y=${spawn.y.toFixed(1)}`);
+  check(await evaluate(devtools, 'window.__debug.run.mode === "play"'), 'Start enters play');
+  check(
+    await evaluate(devtools, '!document.getElementById("hud").classList.contains("hidden")'),
+    'HUD becomes visible',
+  );
+  check(
+    await evaluate(devtools, 'document.getElementById("title").classList.contains("hidden")'),
+    'title screen hides',
+  );
 
+  const locked = await evaluate(
+    devtools,
+    'document.pointerLockElement === document.getElementById("game")',
+  );
+  console.log(
+    `INFO  focus=${await evaluate(devtools, 'document.hasFocus()')} ` +
+    `attempts=${await evaluate(devtools, 'window.__lockAttempts ?? 0')} ` +
+    `error=${await evaluate(devtools, 'window.__lockError ?? "none"')} ` +
+    `pointerLock=${locked}`,
+  );
+  if (HEADFUL) check(locked, 'Start engages pointer lock');
+
+  const spawn = await evaluate(devtools, 'window.__debug.position()');
+  check(spawn.y > 0, 'spawn is in the sky', `y=${spawn.y.toFixed(1)}`);
+
+  // Walking.
   await sleep(400);
-  const before = await evaluate(cdp, 'window.__debug.position()');
-  await key(cdp, 'keyDown', 'KeyW', 'w');
+  const walkStart = await evaluate(devtools, 'window.__debug.position()');
+  await pressKey(devtools, 'keyDown', 'KeyW', 'w');
   await sleep(650);
-  await key(cdp, 'keyUp', 'KeyW', 'w');
-  const after = await evaluate(cdp, 'window.__debug.position()');
-  const walked = Math.hypot(after.x - before.x, after.z - before.z);
-  check(walked > 1.2, 'W walks the player', `${walked.toFixed(2)} blocks`);
+  await pressKey(devtools, 'keyUp', 'KeyW', 'w');
+  const walkEnd = await evaluate(devtools, 'window.__debug.position()');
+  const walked = Math.hypot(walkEnd.x - walkStart.x, walkEnd.z - walkStart.z);
+  check(walked > 1.2, 'W walks the body', `${walked.toFixed(2)} blocks`);
 
-  const beforeJump = await evaluate(cdp, 'window.__debug.position()');
-  await key(cdp, 'keyDown', 'Space', ' ');
+  // Jumping.
+  const jumpStart = await evaluate(devtools, 'window.__debug.position()');
+  await pressKey(devtools, 'keyDown', 'Space', ' ');
   await sleep(120);
-  await key(cdp, 'keyUp', 'Space', ' ');
+  await pressKey(devtools, 'keyUp', 'Space', ' ');
   await sleep(220);
-  const jumping = await evaluate(cdp, 'window.__debug.position()');
-  check(jumping.y > beforeJump.y + 0.35, 'Space jumps', `+${(jumping.y - beforeJump.y).toFixed(2)} y`);
+  const jumpEnd = await evaluate(devtools, 'window.__debug.position()');
+  check(jumpEnd.y > jumpStart.y + 0.35, 'Space jumps', `+${(jumpEnd.y - jumpStart.y).toFixed(2)} y`);
 
-  await evaluate(cdp, 'window.__debug.teleport(0, 72, 0)');
+  // Gliding.
+  await evaluate(devtools, 'window.__debug.teleport(0, 72, 0)');
   await sleep(450);
-  await key(cdp, 'keyDown', 'Space', ' ');
+  await pressKey(devtools, 'keyDown', 'Space', ' ');
   await sleep(500);
-  const glide = await evaluate(cdp, '({ gliding: window.__debug.soul().gliding, y: window.__debug.position().y })');
-  await key(cdp, 'keyUp', 'Space', ' ');
-  check(glide.gliding, 'holding Space in the air opens the glider', `y=${glide.y.toFixed(1)}`);
+  const glide = await evaluate(
+    devtools,
+    '({ gliding: window.__debug.soul().gliding, y: window.__debug.position().y })',
+  );
+  await pressKey(devtools, 'keyUp', 'Space', ' ');
+  check(glide.gliding, 'Space in mid-air opens the glider', `y=${glide.y.toFixed(1)}`);
 
-  // A clean column to break and place in.
-  const blockTest = await evaluate(cdp, `(() => {
+  // Aim at a clean column, then break and place through the same path a click takes.
+  const target = await evaluate(devtools, `(() => {
     const d = window.__debug;
-    const x = Math.floor(d.world.spawn.x) + 3, z = Math.floor(d.world.spawn.z) + 3;
+    const x = Math.floor(d.world.spawn.x) + 3;
+    const z = Math.floor(d.world.spawn.z) + 3;
     const top = d.world.surfaceHeight(x, z);
     d.teleport(x + 0.5, top + 1.05, z + 0.5);
     d.look(Math.PI, -0.9);
     d.player.applyCamera(d.view.camera, 0);
-    const hit = (() => {
-      const eye = d.player.eye(new (d.view.camera.position.constructor)());
-      const dir = d.view.camera.getWorldDirection(new (d.view.camera.position.constructor)());
-      return d.world.raycast(eye, dir, 6.4);
-    })();
-    return { top, hit };
+    const Vector3 = d.view.camera.position.constructor;
+    const eye = d.player.eye(new Vector3());
+    const dir = d.view.camera.getWorldDirection(new Vector3());
+    return { top, hit: d.world.raycast(eye, dir, 6.4) };
   })()`);
-  check(Boolean(blockTest.hit), 'looking down finds a target block');
-  const broke = await evaluate(cdp, `(() => {
-    const d = window.__debug;
-    const before = d.world.edits;
-    const ok = window.__debug.breakAhead();
-    return { ok, edits: d.world.edits - before };
-  })()`);
-  check(broke.ok === true && broke.edits === 1, 'left click path breaks a block');
+  check(Boolean(target.hit), 'looking down targets a block');
 
-  const placed = await evaluate(cdp, `(() => {
-    const d = window.__debug;
-    const before = d.world.edits;
-    const ok = window.__debug.placeAhead();
-    return { ok, edits: d.world.edits - before };
+  const broken = await evaluate(devtools, `(() => {
+    const before = window.__debug.world.edits;
+    const ok = window.__debug.breakAhead();
+    return { ok, edits: window.__debug.world.edits - before };
   })()`);
-  check(placed.ok === true && placed.edits === 1, 'right click path places a block');
+  check(broken.ok === true && broken.edits === 1, 'breakAhead removes exactly one block');
+
+  const placed = await evaluate(devtools, `(() => {
+    const before = window.__debug.world.edits;
+    const ok = window.__debug.placeAhead();
+    return { ok, edits: window.__debug.world.edits - before };
+  })()`);
+  check(placed.ok === true && placed.edits === 1, 'placeAhead adds exactly one block');
 
   if (locked) {
-    const beforeClick = await evaluate(cdp, `(() => {
+    const beforeClick = await evaluate(devtools, `(() => {
       const d = window.__debug;
-      const x = Math.floor(d.world.spawn.x) - 2, z = Math.floor(d.world.spawn.z) + 4;
+      const x = Math.floor(d.world.spawn.x) - 2;
+      const z = Math.floor(d.world.spawn.z) + 4;
       const top = d.world.surfaceHeight(x, z);
       d.teleport(x + 0.5, top + 1.05, z + 0.5);
       d.look(0.4, -1.1);
       d.player.applyCamera(d.view.camera, 0);
       return { edits: d.world.edits, aim: Boolean(d.aim()) };
     })()`);
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: WIDTH / 2, y: HEIGHT / 2, button: 'left', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: WIDTH / 2, y: HEIGHT / 2, button: 'left', clickCount: 1 });
-    await sleep(400);
-    const afterClick = await evaluate(cdp, 'window.__debug.world.edits');
-    check(beforeClick.aim && afterClick > beforeClick.edits, 'a real left click breaks a block under pointer lock');
 
-    const beforePlace = await evaluate(cdp, 'window.__debug.world.edits');
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: WIDTH / 2, y: HEIGHT / 2, button: 'right', clickCount: 1 });
-    await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: WIDTH / 2, y: HEIGHT / 2, button: 'right', clickCount: 1 });
+    await clickCenter(devtools, 'left');
     await sleep(400);
-    check(await evaluate(cdp, 'window.__debug.world.edits') > beforePlace, 'a real right click places a block under pointer lock');
+    const afterLeft = await evaluate(devtools, 'window.__debug.world.edits');
+    check(
+      beforeClick.aim && afterLeft > beforeClick.edits,
+      'a real left click breaks a block under pointer lock',
+    );
 
-    const yawBefore = await evaluate(cdp, 'window.__debug.player.yaw');
-    await evaluate(cdp, 'window.dispatchEvent(new MouseEvent("mousemove", { movementX: 140, movementY: 20, bubbles: true }))');
+    const beforeRight = await evaluate(devtools, 'window.__debug.world.edits');
+    await clickCenter(devtools, 'right');
+    await sleep(400);
+    check(
+      await evaluate(devtools, 'window.__debug.world.edits') > beforeRight,
+      'a real right click places a block under pointer lock',
+    );
+
+    const yawBefore = await evaluate(devtools, 'window.__debug.player.yaw');
+    await evaluate(
+      devtools,
+      'window.dispatchEvent(new MouseEvent("mousemove", { movementX: 140, movementY: 20, bubbles: true }))',
+    );
     await sleep(250);
-    const yawAfter = await evaluate(cdp, 'window.__debug.player.yaw');
-    check(Math.abs(yawAfter - yawBefore) > 0.05, 'pointer-locked mouse look turns the camera', `${(yawAfter - yawBefore).toFixed(3)} rad`);
+    const yawAfter = await evaluate(devtools, 'window.__debug.player.yaw');
+    check(
+      Math.abs(yawAfter - yawBefore) > 0.05,
+      'pointer-locked mouse movement turns the view',
+      `${(yawAfter - yawBefore).toFixed(3)} rad`,
+    );
   }
 
-  const slots = await evaluate(cdp, `(() => {
-    const ev = new KeyboardEvent('keydown', { code: 'Digit5', key: '5', bubbles: true });
-    window.dispatchEvent(ev);
-    return true;
-  })()`);
+  // Digit keys choose a hotbar slot.
+  await evaluate(
+    devtools,
+    'window.dispatchEvent(new KeyboardEvent("keydown", { code: "Digit5", key: "5", bubbles: true }))',
+  );
   await sleep(250);
-  const slotPick = await evaluate(cdp, 'window.__debug.run.selected');
-  check(slots && slotPick === 4, 'digit keys pick a hotbar slot', `slot=${slotPick + 1}`);
+  const selected = await evaluate(devtools, 'window.__debug.run.selected');
+  check(selected === 4, 'digit keys pick a hotbar slot', `slot=${selected + 1}`);
 
-  // Falling out of the world loses the run.
-  await evaluate(cdp, 'window.__debug.teleport(0, -30, 0)');
+  // The void claims the run.
+  await evaluate(devtools, 'window.__debug.teleport(0, -30, 0)');
   await sleep(400);
-  check(await evaluate(cdp, 'window.__debug.run.mode === "lost"'), 'falling into the void loses');
-  check(await evaluate(cdp, 'document.getElementById("end").classList.contains("hidden") === false'), 'lose screen is shown');
+  check(await evaluate(devtools, 'window.__debug.run.mode === "lost"'), 'falling into the void loses');
+  check(
+    await evaluate(devtools, '!document.getElementById("end").classList.contains("hidden")'),
+    'lose screen appears',
+  );
 
-  await clickElement(cdp, '#again-btn');
+  await clickSelector(devtools, '#again-btn');
   await sleep(1200);
-  check(await evaluate(cdp, 'window.__debug.run.mode === "play"'), 'play again restarts a fresh run');
-  check(await evaluate(cdp, 'window.__debug.position().y > 0'), 'restart spawns in the sky');
+  check(await evaluate(devtools, 'window.__debug.run.mode === "play"'), 'Play again starts a fresh run');
+  check(await evaluate(devtools, 'window.__debug.position().y > 0'), 'the fresh run spawns in the sky');
 
-  // Mine a real crystal spire, starting one shard short of the goal.
-  const win = await evaluate(cdp, `(() => {
+  // Mine a real crystal spire, one shard short of the goal.
+  const finale = await evaluate(devtools, `(() => {
     const d = window.__debug;
-    const sp = d.world.spires.find((s) => s.height >= 2) ?? d.world.spires[0];
-    if (!sp) return { error: 'no spire' };
-    const px = sp.x + 3, pz = sp.z;
+    const spire = d.world.spires.find((s) => s.height >= 2) ?? d.world.spires[0];
+    if (!spire) return { error: 'no spire' };
+
+    const px = spire.x + 3;
+    const pz = spire.z;
     const top = d.world.surfaceHeight(px, pz);
     d.teleport(px + 0.5, top + 1.05, pz + 0.5);
+
     const eyeY = top + 1.05 + 1.62;
-    const dx = sp.x + 0.5 - (px + 0.5), dy = sp.y + 0.5 - eyeY, dz = sp.z + 0.5 - (pz + 0.5);
+    const dx = spire.x + 0.5 - (px + 0.5);
+    const dy = spire.y + 0.5 - eyeY;
+    const dz = spire.z + 0.5 - (pz + 0.5);
     d.look(Math.atan2(-dx, -dz), Math.atan2(dy, Math.hypot(dx, dz)));
     d.player.applyCamera(d.view.camera, 0);
+
     d.run.shards = 11;
     d.hud.setShards(11);
+
     let result = null;
     for (let i = 0; i < 8 && d.run.mode === 'play'; i += 1) result = d.breakAhead();
     return { result, mode: d.run.mode, shards: d.run.shards };
   })()`);
-  check(win.mode === 'won', 'mining the twelfth shard wins the run', JSON.stringify(win));
-  check(await evaluate(cdp, 'document.getElementById("end").classList.contains("hidden") === false'), 'win screen is shown');
+  check(finale.mode === 'won', 'the twelfth shard wins the run', JSON.stringify(finale));
+  check(
+    await evaluate(devtools, '!document.getElementById("end").classList.contains("hidden")'),
+    'win screen appears',
+  );
 
-  return problems;
+  return failures;
 }
+
+// ---------------------------------------------------------------------- main
 
 const mode = process.argv[2] ?? 'all';
 const { chrome, page } = await launchChrome();
 let exitCode = 0;
+
 try {
-  const cdp = await connect(page);
-  await cdp.send('Page.enable');
-  await cdp.send('Runtime.enable');
-  await cdp.send('Log.enable');
-  await cdp.send('Emulation.setDeviceMetricsOverride', {
-    width: WIDTH,
-    height: HEIGHT,
+  const devtools = await attach(page);
+  await devtools.send('Page.enable');
+  await devtools.send('Runtime.enable');
+  await devtools.send('Log.enable');
+  await devtools.send('Emulation.setDeviceMetricsOverride', {
+    width: VIEWPORT.width,
+    height: VIEWPORT.height,
     deviceScaleFactor: 1,
     mobile: false,
   });
-  const errors = watchErrors(cdp);
+
+  const problems = watchForErrors(devtools);
 
   try {
     if (mode === 'shots' || mode === 'all') {
-      mkdirSync(SHOTS, { recursive: true });
-      await shoot(cdp, 'sunset', `${BASE}/?shot=sunset&seed=7`, join(SHOTS, '1-sunset.jpg'));
-      await shoot(cdp, 'build', `${BASE}/?shot=build&seed=7`, join(SHOTS, '2-build.jpg'));
-      await shoot(cdp, 'glide', `${BASE}/?shot=glide&seed=7`, join(SHOTS, '3-glide.jpg'));
-      await shoot(cdp, 'night', `${BASE}/?shot=night&seed=7`, join(SHOTS, '4-night.jpg'));
-      await openPage(cdp, `${BASE}/?seed=7`);
-      await waitFor(cdp, 'document.getElementById("boot").classList.contains("hidden")', 25000);
+      mkdirSync(SCREENSHOT_DIR, { recursive: true });
+      await stagedShot(devtools, 'sunset', join(SCREENSHOT_DIR, '1-sunset.jpg'));
+      await stagedShot(devtools, 'build', join(SCREENSHOT_DIR, '2-build.jpg'));
+      await stagedShot(devtools, 'glide', join(SCREENSHOT_DIR, '3-glide.jpg'));
+      await stagedShot(devtools, 'night', join(SCREENSHOT_DIR, '4-night.jpg'));
+
+      // The title screen is captured for review only, so it stays out of the four shipped shots.
+      await open(devtools, `${BASE}/?seed=7`);
+      await waitFor(devtools, 'document.getElementById("boot").classList.contains("hidden")');
       await sleep(900);
-      const titleSize = await capture(cdp, join(tmpdir(), 'skybound-title.jpg'));
-      console.log(`shot title: ${join(tmpdir(), 'skybound-title.jpg')} (${(titleSize / 1024).toFixed(0)} KiB)`);
+      await saveScreenshot(devtools, join(tmpdir(), 'skybound-title.jpg'));
     }
 
     if (mode === 'smoke' || mode === 'all') {
-      const problems = await smoke(cdp);
-      if (problems.length) {
+      const failures = await smoke(devtools);
+      if (failures.length > 0) {
         exitCode = 1;
-        console.log(`SMOKE FAILURES: ${problems.join(', ')}`);
+        console.log(`SMOKE FAILURES: ${failures.join(', ')}`);
       } else {
         console.log('SMOKE OK');
       }
     }
   } finally {
-    if (errors.length) {
-      console.log('--- browser console errors ---');
-      [...new Set(errors)].forEach((line) => console.log(line));
+    if (problems.length > 0) {
       exitCode = 1;
+      console.log('--- browser console problems ---');
+      [...new Set(problems)].forEach((problem) => console.log(problem));
     } else {
       console.log('--- no browser console errors ---');
     }
@@ -402,4 +492,5 @@ try {
 } finally {
   chrome.kill('SIGKILL');
 }
+
 process.exit(exitCode);

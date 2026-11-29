@@ -1,32 +1,34 @@
-// The flat layer over the world: hotbar swatches painted from the atlas, shard pips, low-gravity and
-// gliding tags, toasts, and the title, pause and end screens. Buttons call back into the game loop.
+// The flat layer above the world: shard counter and pips, the two status tags, the crosshair,
+// the hotbar (each swatch painted from the block atlas), transient toasts, and the title, pause and
+// end panels. It owns no game state: main.js calls these setters and the buttons call back.
+
 import { BLOCKS, blockName, HOTBAR, SHARD_GOAL } from './blocks.js';
 
-/** mm:ss for the end screen. */
+/** Whole seconds as m:ss for the end-of-run stats. */
 function formatTime(seconds) {
   const whole = Math.max(0, Math.floor(seconds));
   return `${Math.floor(whole / 60)}:${String(whole % 60).padStart(2, '0')}`;
 }
 
-/** One hotbar cell: the block's top tile plus its number key. */
-function makeSlot(atlas, id, index) {
-  const block = BLOCKS[id];
+/** One hotbar cell: a crisp atlas swatch, a number badge, and a selected state. */
+function buildSlot(atlas, blockId, index) {
   const slot = document.createElement('div');
   slot.className = 'slot';
 
-  const swatch = atlas.tileCanvas(block.top, 48);
+  const swatch = atlas.tileCanvas(BLOCKS[blockId].top, 48);
   swatch.setAttribute('aria-hidden', 'true');
 
-  const number = document.createElement('span');
-  number.className = 'num';
-  number.textContent = String(index + 1);
+  const badge = document.createElement('span');
+  badge.className = 'num';
+  badge.textContent = String(index + 1);
 
-  slot.append(swatch, number);
+  slot.append(swatch, badge);
   return slot;
 }
 
 export function createHud(atlas, handlers = {}) {
   const byId = (id) => document.getElementById(id);
+
   const hud = byId('hud');
   const hotbar = byId('hotbar');
   const pips = byId('pips');
@@ -42,14 +44,14 @@ export function createHud(atlas, handlers = {}) {
 
   byId('shard-goal').textContent = String(SHARD_GOAL);
 
-  const slots = HOTBAR.map((id, index) => {
-    const slot = makeSlot(atlas, id, index);
+  const slots = HOTBAR.map((blockId, index) => {
+    const slot = buildSlot(atlas, blockId, index);
     hotbar.append(slot);
     return slot;
   });
 
   for (let i = 0; i < SHARD_GOAL; i += 1) pips.append(document.createElement('i'));
-  const pipEls = [...pips.children];
+  const pipMarks = [...pips.children];
 
   let toastTimer = 0;
 
@@ -64,14 +66,14 @@ export function createHud(atlas, handlers = {}) {
 
     setSlot(index) {
       slots.forEach((slot, i) => slot.classList.toggle('sel', i === index));
-      const id = HOTBAR[index];
-      selectedName.textContent = id ? blockName(id) : '';
+      const blockId = HOTBAR[index];
+      selectedName.textContent = blockId === undefined ? '' : blockName(blockId);
     },
 
     setShards(count) {
       const shown = Math.max(0, Math.min(SHARD_GOAL, count));
       shardCount.textContent = String(shown);
-      pipEls.forEach((pip, i) => pip.classList.toggle('on', i < shown));
+      pipMarks.forEach((pip, i) => pip.classList.toggle('on', i < shown));
     },
 
     setGravity(low) {

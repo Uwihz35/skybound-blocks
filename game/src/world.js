@@ -1,44 +1,55 @@
-// The sky: a chunked voxel field with a cluster of floating islands grown from a seed. Islands are
-// lenses of stone with grass on top, trees, crystal spires, and crystal teeth hanging underneath; the
-// space around each island is a low-gravity aura, which is what makes the jump and the glide work.
+// The sky itself: a chunked voxel volume holding a seed-grown archipelago.
+//
+// Generation runs in five passes over the island plan — carve the stone lens, paint grass and dirt
+// on it, plant trees, raise crystal spires, hang crystal teeth underneath — and only then picks the
+// spawn. Around every island is a low-gravity aura column, which is the twist the whole game hangs
+// on: inside one, jumps go more than twice as high and falls are slow enough to steer.
+//
+// Chunks are 16 x 16 x 80 slabs of Uint8Array. A chunk records how many blocks it holds and the
+// lowest and highest occupied layer, which lets the mesher skip empty space instead of walking the
+// full volume every rebuild.
+
 import { AIR, CRYSTAL, DIRT, GRASS, LEAVES, STONE, WOOD } from './blocks.js';
 import { makeFbm2, makeRng } from './random.js';
 
 export const CHUNK = 16;
 export const HEIGHT = 80;
+// The archipelago never leaves this square of chunks; anything outside reads as open air.
 export const MIN_CX = -8;
 export const MAX_CX = 7;
 
-const CHUNK_VOLUME = CHUNK * CHUNK * HEIGHT;
-const chunkKey = (cx, cz) => `${cx},${cz}`;
-const cellKey = (x, y, z) => `${x},${y},${z}`;
-const cellIndex = (lx, lz, y) => (y * CHUNK + lz) * CHUNK + lx;
+const SLAB = CHUNK * CHUNK * HEIGHT;
+const chunkId = (cx, cz) => `${cx},${cz}`;
+const voxelId = (x, y, z) => `${x},${y},${z}`;
+const offsetIn = (lx, lz, y) => (y * CHUNK + lz) * CHUNK + lx;
 
-/** Inclusive offsets from -radius to +radius, so a square scan is just two nested for-of loops. */
-function squareOffsets(radius) {
-  const offsets = [];
-  for (let i = -radius; i <= radius; i += 1) offsets.push(i);
-  return offsets;
+/** -n .. +n inclusive, ready for for-of. */
+function span(radius) {
+  const out = [];
+  for (let i = -radius; i <= radius; i += 1) out.push(i);
+  return out;
 }
 
-function emptyChunk() {
-  return { data: new Uint8Array(CHUNK_VOLUME), solid: 0, minY: HEIGHT, maxY: -1 };
+function blankChunk() {
+  return { data: new Uint8Array(SLAB), count: 0, low: HEIGHT, high: -1 };
 }
 
-/** Reads and writes into one chunk's array without consulting the world again. */
-function storeVoxel(chunk, lx, y, lz, id) {
-  const i = cellIndex(lx, lz, y);
-  const prev = chunk.data[i];
-  if (prev === id) return false;
-  chunk.data[i] = id;
-  if (prev === AIR) {
-    if (id !== AIR) {
-      chunk.solid += 1;
-      if (y < chunk.minY) chunk.minY = y;
-      if (y > chunk.maxY) chunk.maxY = y;
-    }
+/**
+ * Writes one voxel straight into a chunk's array and keeps its counters truthful. Returns whether
+ * anything changed.
+ */
+function putVoxel(chunk, lx, y, lz, id) {
+  const at = offsetIn(lx, lz, y);
+  const before = chunk.data[at];
+  if (before === id) return false;
+
+  chunk.data[at] = id;
+  if (before === AIR) {
+    chunk.count += 1;
+    if (y < chunk.low) chunk.low = y;
+    if (y > chunk.high) chunk.high = y;
   } else if (id === AIR) {
-    chunk.solid -= 1;
+    chunk.count -= 1;
   }
   return true;
 }
@@ -60,68 +71,73 @@ export class World {
     this.seed = seed >>> 0;
   }
 
-  // ---------------------------------------------------------------- storage
+  // ------------------------------------------------------------------ storage
 
-  /** The chunk record at these chunk coordinates, optionally created empty. */
   chunkAt(cx, cz, create = false) {
-    const key = chunkKey(cx, cz);
+    const key = chunkId(cx, cz);
     let chunk = this.chunks.get(key);
     if (chunk === undefined && create) {
-      chunk = emptyChunk();
+      chunk = blankChunk();
       this.chunks.set(key, chunk);
     }
     return chunk;
   }
 
-  /** Voxel id at a world coordinate; anything outside the built box reads as air. */
+  /** Voxel id at a world coordinate. Outside the built box is air, never an error. */
   get(x, y, z) {
     if (y < 0 || y >= HEIGHT) return AIR;
     const cx = Math.floor(x / CHUNK);
     const cz = Math.floor(z / CHUNK);
     if (cx < MIN_CX || cx > MAX_CX || cz < MIN_CX || cz > MAX_CX) return AIR;
-    const chunk = this.chunks.get(chunkKey(cx, cz));
+    const chunk = this.chunks.get(chunkId(cx, cz));
     if (chunk === undefined) return AIR;
-    return chunk.data[cellIndex(x - cx * CHUNK, z - cz * CHUNK, y)];
+    return chunk.data[offsetIn(x - cx * CHUNK, z - cz * CHUNK, y)];
   }
 
-  /** Generation-only write: no dirty chunk, no crystal bookkeeping. */
+  /** Generator write: updates the chunk but not dirtiness or crystal bookkeeping. */
   rawSet(x, y, z, id) {
     if (y < 0 || y >= HEIGHT) return false;
     const cx = Math.floor(x / CHUNK);
     const cz = Math.floor(z / CHUNK);
     if (cx < MIN_CX || cx > MAX_CX || cz < MIN_CX || cz > MAX_CX) return false;
     const chunk = this.chunkAt(cx, cz, true);
-    return storeVoxel(chunk, x - cx * CHUNK, y, z - cz * CHUNK, id);
+    return putVoxel(chunk, x - cx * CHUNK, y, z - cz * CHUNK, id);
   }
 
-  /** A player edit. Returns true when the block changed. */
+  /**
+   * A player or scene edit. Marks the chunk and any touched neighbour dirty, forgets the block's
+   * natural-crystal status, and counts the edit.
+   */
   set(x, y, z, id) {
     if (y < 0 || y >= HEIGHT) return false;
     const cx = Math.floor(x / CHUNK);
     const cz = Math.floor(z / CHUNK);
     if (cx < MIN_CX || cx > MAX_CX || cz < MIN_CX || cz > MAX_CX) return false;
+
     const chunk = this.chunkAt(cx, cz, true);
     const lx = x - cx * CHUNK;
     const lz = z - cz * CHUNK;
-    const prev = chunk.data[cellIndex(lx, lz, y)];
-    if (!storeVoxel(chunk, lx, y, lz, id)) return false;
+    const before = chunk.data[offsetIn(lx, lz, y)];
+    if (!putVoxel(chunk, lx, y, lz, id)) return false;
 
-    if (prev === CRYSTAL || id === CRYSTAL) {
+    if (before === CRYSTAL || id === CRYSTAL) {
       this.crystalVersion += 1;
-      this.naturalCrystals.delete(cellKey(x, y, z));
+      this.naturalCrystals.delete(voxelId(x, y, z));
     }
+
     this.markDirty(cx, cz);
     if (lx === 0) this.markDirty(cx - 1, cz);
     if (lx === CHUNK - 1) this.markDirty(cx + 1, cz);
     if (lz === 0) this.markDirty(cx, cz - 1);
     if (lz === CHUNK - 1) this.markDirty(cx, cz + 1);
+
     this.edits += 1;
     return true;
   }
 
   markDirty(cx, cz) {
     if (cx < MIN_CX || cx > MAX_CX || cz < MIN_CX || cz > MAX_CX) return;
-    this.dirty.add(chunkKey(cx, cz));
+    this.dirty.add(chunkId(cx, cz));
   }
 
   takeDirty() {
@@ -131,19 +147,18 @@ export class World {
   }
 
   chunkData(cx, cz) {
-    return this.chunks.get(chunkKey(cx, cz));
+    return this.chunks.get(chunkId(cx, cz));
   }
 
-  /** Keys of every chunk that holds at least one solid voxel. */
   filledChunks() {
     const keys = [];
     this.chunks.forEach((chunk, key) => {
-      if (chunk.solid > 0) keys.push(key);
+      if (chunk.count > 0) keys.push(key);
     });
     return keys;
   }
 
-  // ---------------------------------------------------------------- worldgen
+  // ------------------------------------------------------------------ worldgen
 
   generate(seed) {
     this.setSeed(seed);
@@ -154,7 +169,7 @@ export class World {
     this.naturalCrystals = new Set();
     this.crystalVersion += 1;
 
-    const rng = makeRng(this.seed ^ 0x2f6e2b1);
+    const rng = makeRng(this.seed ^ 0x51ed270b);
     this.planIslands(rng);
 
     for (const island of this.islands) this.shapeIsland(island);
@@ -163,6 +178,7 @@ export class World {
     for (const island of this.islands) this.growSpires(island, rng);
     for (const island of this.islands) this.hangCrystals(island, rng);
 
+    // The aura is decided once the shape is known, so the HUD and physics agree with it.
     for (const island of this.islands) island.aura = island.r * 1.6;
 
     this.spawn = this.findSpawn();
@@ -170,18 +186,23 @@ export class World {
     this.trimSpawnTrees();
   }
 
-  /** The home island, a ring of seven, then two small high ones. */
+  /** One broad home island, a ring of seven, then two small ones floating high overhead. */
   planIslands(rng) {
-    const islands = [{ x: 0, y: 46, z: 0, r: 31, ryTop: 10, ryBottom: 22, home: true, index: 0 }];
+    const plan = [
+      {
+        x: 0, y: 46, z: 0,
+        r: 31, ryTop: 10, ryBottom: 22,
+        home: true, index: 0,
+      },
+    ];
 
-    const ring = 7;
-    for (let i = 0; i < ring; i += 1) {
-      const angle = (i / ring) * Math.PI * 2 + (rng() - 0.5) * 0.24;
-      const dist = 63 + rng() * 24;
-      islands.push({
-        x: Math.round(Math.cos(angle) * dist),
+    for (let i = 0; i < 7; i += 1) {
+      const angle = (i / 7) * Math.PI * 2 + (rng() - 0.5) * 0.24;
+      const spread = 63 + rng() * 24;
+      plan.push({
+        x: Math.round(Math.cos(angle) * spread),
         y: Math.round(33 + rng() * 26),
-        z: Math.round(Math.sin(angle) * dist),
+        z: Math.round(Math.sin(angle) * spread),
         r: Math.round(17 + rng() * 9),
         ryTop: 6 + rng() * 4,
         ryBottom: 13 + rng() * 8,
@@ -191,53 +212,56 @@ export class World {
 
     for (let i = 0; i < 2; i += 1) {
       const angle = rng() * Math.PI * 2;
-      const dist = 24 + rng() * 18;
-      islands.push({
-        x: Math.round(Math.cos(angle) * dist),
+      const spread = 24 + rng() * 18;
+      plan.push({
+        x: Math.round(Math.cos(angle) * spread),
         y: Math.round(64 + rng() * 6),
-        z: Math.round(Math.sin(angle) * dist),
+        z: Math.round(Math.sin(angle) * spread),
         r: Math.round(8 + rng() * 4),
         ryTop: 4.5,
         ryBottom: 7 + rng() * 3,
-        index: ring + 1 + i,
+        index: 8 + i,
       });
     }
 
-    this.islands = islands;
+    this.islands = plan;
   }
 
-  /** Builds the stone lens: a warped disc with a noisy dome above and a deep tapered root below. */
+  /**
+   * Fills the stone lens for one island. A radial disc decides membership, then two noise fields
+   * bend the crown up and draw the underside root down into a long tapered point.
+   */
   shapeIsland(island) {
     const crest = makeFbm2(this.seed + island.index * 1013, 2);
     const root = makeFbm2(this.seed + island.index * 7919 + 17, 3);
-    const offsets = squareOffsets(Math.ceil(island.r * 1.22));
+    const reach = Math.ceil(island.r * 1.22);
 
-    for (const dx of offsets) {
-      for (const dz of offsets) {
+    for (const dx of span(reach)) {
+      for (const dz of span(reach)) {
         const x = island.x + dx;
         const z = island.z + dz;
         const nx = dx / island.r;
         const nz = dz / island.r;
-        const d2 = nx * nx + nz * nz;
         const warp = (crest(x * 0.052 + 11.3, z * 0.052 + 7.9) - 0.5) * 0.26;
-        if (d2 * (1 + warp) > 1.04) continue;
+        const radiusSq = (nx * nx + nz * nz) * (1 + warp);
+        if (radiusSq > 1.04) continue;
 
-        const t = Math.max(0, 1 - d2 * (1 + warp));
-        const topY = island.y + Math.sqrt(t) * island.ryTop * (0.84 + 0.34 * crest(x * 0.09, z * 0.09));
-        const botY = island.y - Math.pow(t, 0.82) * island.ryBottom * (0.78 + 0.44 * root(x * 0.075, z * 0.075));
+        const drop = Math.max(0, 1 - radiusSq);
+        const crownLift = Math.sqrt(drop) * island.ryTop * (0.84 + 0.34 * crest(x * 0.09, z * 0.09));
+        const rootPull = Math.pow(drop, 0.82) * island.ryBottom * (0.78 + 0.44 * root(x * 0.075, z * 0.075));
 
-        const yTop = Math.floor(topY);
-        let yBot = Math.ceil(botY);
-        if (yTop - yBot < 2) yBot = yTop - 2;
+        const top = Math.floor(island.y + crownLift);
+        let bottom = Math.ceil(island.y - rootPull);
+        if (top - bottom < 2) bottom = top - 2;
 
-        for (let y = Math.max(0, yBot); y <= Math.min(HEIGHT - 1, yTop); y += 1) {
+        for (let y = Math.max(0, bottom); y <= Math.min(HEIGHT - 1, top); y += 1) {
           this.rawSet(x, y, z, STONE);
         }
       }
     }
   }
 
-  /** Highest solid voxel in a column, or -1 for an empty one. */
+  /** Topmost solid voxel in a column, or -1 when the column is empty sky. */
   surfaceHeight(x, z) {
     for (let y = HEIGHT - 1; y >= 0; y -= 1) {
       if (this.get(x, y, z) !== AIR) return y;
@@ -245,11 +269,11 @@ export class World {
     return -1;
   }
 
-  /** Paints grass over the stone top and a few layers of dirt beneath it. */
+  /** Caps every stone column with grass and buries a few layers of dirt beneath it. */
   layerIsland(island, rng) {
-    const offsets = squareOffsets(Math.ceil(island.r * 1.08));
-    for (const dx of offsets) {
-      for (const dz of offsets) {
+    const reach = Math.ceil(island.r * 1.08);
+    for (const dx of span(reach)) {
+      for (const dz of span(reach)) {
         const x = island.x + dx;
         const z = island.z + dz;
         const top = this.surfaceHeight(x, z);
@@ -266,12 +290,13 @@ export class World {
   }
 
   /**
-   * The surface height of a spot whose whole neighbourhood is level within one block and open above,
-   * or false when the ground there is uneven or already covered.
+   * Surface height for a spot whose 3 x 3 neighbourhood sits within one block of level and has open
+   * air above it; false if the ground is rough or already occupied.
    */
   flatEnough(x, z, radius = 1) {
     const height = this.surfaceHeight(x, z);
     if (height < 1) return false;
+
     for (let ox = -radius; ox <= radius; ox += 1) {
       for (let oz = -radius; oz <= radius; oz += 1) {
         if (Math.abs(this.surfaceHeight(x + ox, z + oz) - height) > 1) return false;
@@ -281,23 +306,25 @@ export class World {
     return height;
   }
 
-  /** Trunk plus a rounded crown, one tree per few blocks of island radius. */
+  /** Trunk plus a round crown, one tree per few blocks of island radius. */
   plantTrees(island, rng) {
     const wanted = Math.max(1, Math.round(island.r / 8));
+
     for (let i = 0; i < wanted; i += 1) {
       for (let attempt = 0; attempt < 16; attempt += 1) {
         const angle = rng() * Math.PI * 2;
-        const dist = Math.sqrt(rng()) * island.r * 0.72;
-        const x = island.x + Math.round(Math.cos(angle) * dist);
-        const z = island.z + Math.round(Math.sin(angle) * dist);
-        const h = this.flatEnough(x, z);
-        if (h < 1 || this.get(x, h, z) !== GRASS) continue;
+        const distance = Math.sqrt(rng()) * island.r * 0.72;
+        const x = island.x + Math.round(Math.cos(angle) * distance);
+        const z = island.z + Math.round(Math.sin(angle) * distance);
+
+        const ground = this.flatEnough(x, z);
+        if (ground < 1 || this.get(x, ground, z) !== GRASS) continue;
         if (island.home && Math.hypot(x - 2, z - 2) < 7) continue;
 
         const trunk = 4 + Math.floor(rng() * 3);
-        for (let k = 1; k <= trunk; k += 1) this.rawSet(x, h + k, z, WOOD);
+        for (let k = 1; k <= trunk; k += 1) this.rawSet(x, ground + k, z, WOOD);
 
-        const crownY = h + trunk;
+        const crownY = ground + trunk;
         for (let ox = -2; ox <= 2; ox += 1) {
           for (let oz = -2; oz <= 2; oz += 1) {
             for (let oy = -2; oy <= 2; oy += 1) {
@@ -313,61 +340,65 @@ export class World {
     }
   }
 
-  /** A crystal that belongs to the world rather than to a player's hand. */
+  /** Crystal placed by generation: remembered so it can pay a shard when mined. */
   addNaturalCrystal(x, y, z) {
     this.rawSet(x, y, z, CRYSTAL);
-    if (this.get(x, y, z) === CRYSTAL) this.naturalCrystals.add(cellKey(x, y, z));
+    if (this.get(x, y, z) === CRYSTAL) this.naturalCrystals.add(voxelId(x, y, z));
   }
 
-  /** Crystal spires standing on the grass, one to three per island. */
+  /** A short standing crystal, sometimes with a smaller shard leaning off its base. */
   growSpires(island, rng) {
     const wanted = island.home ? 3 : island.r > 14 ? 2 : 1;
+
     for (let i = 0; i < wanted; i += 1) {
       for (let attempt = 0; attempt < 18; attempt += 1) {
         const angle = rng() * Math.PI * 2;
-        const dist = Math.sqrt(rng()) * island.r * 0.62;
-        const x = island.x + Math.round(Math.cos(angle) * dist);
-        const z = island.z + Math.round(Math.sin(angle) * dist);
-        const h = this.flatEnough(x, z);
-        if (h < 1 || this.get(x, h, z) !== GRASS) continue;
+        const distance = Math.sqrt(rng()) * island.r * 0.62;
+        const x = island.x + Math.round(Math.cos(angle) * distance);
+        const z = island.z + Math.round(Math.sin(angle) * distance);
+
+        const ground = this.flatEnough(x, z);
+        if (ground < 1 || this.get(x, ground, z) !== GRASS) continue;
         if (island.home && Math.hypot(x - 2, z - 2) < 10) continue;
 
-        const tall = 2 + Math.floor(rng() * 3);
-        for (let k = 1; k <= tall; k += 1) this.addNaturalCrystal(x, h + k, z);
-        if (rng() < 0.6) this.addNaturalCrystal(x + 1, h + 1, z);
-        if (rng() < 0.45) this.addNaturalCrystal(x - 1, h + 1, z);
-        this.spires.push({ x, y: h + 1, z, height: tall, island });
+        const height = 2 + Math.floor(rng() * 3);
+        for (let k = 1; k <= height; k += 1) this.addNaturalCrystal(x, ground + k, z);
+        if (rng() < 0.6) this.addNaturalCrystal(x + 1, ground + 1, z);
+        if (rng() < 0.45) this.addNaturalCrystal(x - 1, ground + 1, z);
+
+        this.spires.push({ x, y: ground + 1, z, height, island });
         break;
       }
     }
   }
 
-  /** Crystal teeth growing down from the underside, sometimes stepping sideways as they fall. */
+  /** Crystal teeth under an island, occasionally stepping sideways as they grow downward. */
   hangCrystals(island, rng) {
     const wanted = 5 + Math.floor(rng() * 3);
+
     for (let i = 0; i < wanted; i += 1) {
       for (let attempt = 0; attempt < 20; attempt += 1) {
         const angle = rng() * Math.PI * 2;
-        const dist = island.r * (0.35 + rng() * 0.5);
-        const x = island.x + Math.round(Math.cos(angle) * dist);
-        const z = island.z + Math.round(Math.sin(angle) * dist);
+        const distance = island.r * (0.35 + rng() * 0.5);
+        const x = island.x + Math.round(Math.cos(angle) * distance);
+        const z = island.z + Math.round(Math.sin(angle) * distance);
         if (this.get(x, island.y, z) === AIR) continue;
 
-        let low = -1;
+        let underside = -1;
         for (let y = Math.max(0, island.y); y >= 0; y -= 1) {
           if (this.get(x, y, z) !== AIR) {
-            low = y;
+            underside = y;
             break;
           }
         }
-        if (low < 2) continue;
+        if (underside < 2) continue;
 
         const run = 2 + Math.floor(rng() * 3);
         let cx = x;
         let cz = z;
         for (let k = 1; k <= run; k += 1) {
-          if (this.get(cx, low - k, cz) !== AIR) break;
-          this.addNaturalCrystal(cx, low - k, cz);
+          if (this.get(cx, underside - k, cz) !== AIR) break;
+          this.addNaturalCrystal(cx, underside - k, cz);
           if (k < run && rng() < 0.35) {
             cx += rng() < 0.5 ? -1 : 1;
             cz += rng() < 0.5 ? -1 : 1;
@@ -381,54 +412,55 @@ export class World {
   findSpawn() {
     const x = 2;
     const z = 2;
-    const h = this.surfaceHeight(x, z);
-    return { x: x + 0.5, y: h < 1 ? 60 : h + 1.05, z: z + 0.5 };
+    const height = this.surfaceHeight(x, z);
+    return { x: x + 0.5, y: height < 1 ? 60 : height + 1.05, z: z + 0.5 };
   }
 
-  /** Levels the spawn column and carves five blocks of headroom over a 3 x 3 pad. */
+  /** Levels the spawn block and clears five blocks of headroom over a 3 x 3 pad. */
   clearSpawnPad() {
     const sx = Math.floor(this.spawn.x);
     const sz = Math.floor(this.spawn.z);
-    const base = this.surfaceHeight(sx, sz);
-    if (base < 1) return;
+    const ground = this.surfaceHeight(sx, sz);
+    if (ground < 1) return;
 
-    this.rawSet(sx, base, sz, GRASS);
+    this.rawSet(sx, ground, sz, GRASS);
     for (let dx = -1; dx <= 1; dx += 1) {
       for (let dz = -1; dz <= 1; dz += 1) {
-        for (let dy = 1; dy <= 5; dy += 1) this.rawSet(sx + dx, base + dy, sz + dz, AIR);
+        for (let dy = 1; dy <= 5; dy += 1) this.rawSet(sx + dx, ground + dy, sz + dz, AIR);
       }
     }
-    this.spawn = { x: sx + 0.5, y: base + 1.05, z: sz + 0.5 };
+    this.spawn = { x: sx + 0.5, y: ground + 1.05, z: sz + 0.5 };
   }
 
-  /** Removes any tree that grew over the spawn pad. */
+  /** Removes trunk or leaves that ended up over the spawn clearing. */
   trimSpawnTrees() {
     const sx = Math.floor(this.spawn.x);
     const sz = Math.floor(this.spawn.z);
     const eye = Math.round(this.spawn.y);
+
     for (let dx = -3; dx <= 3; dx += 1) {
       for (let dz = -3; dz <= 3; dz += 1) {
         for (let dy = 2; dy <= 9; dy += 1) {
-          const id = this.get(sx + dx, eye + dy, sz + dz);
-          if (id === LEAVES || id === WOOD) this.rawSet(sx + dx, eye + dy, sz + dz, AIR);
+          const y = eye + dy;
+          const id = this.get(sx + dx, y, sz + dz);
+          if (id === LEAVES || id === WOOD) this.rawSet(sx + dx, y, sz + dz, AIR);
         }
       }
     }
   }
 
-  // ---------------------------------------------------------------- queries
+  // ------------------------------------------------------------------ queries
 
   /**
-   * Islands hold a column of low gravity: wide as 1.6 island radii, from just under the root to a
-   * little above the crown. Jumping inside it goes far higher and falling is slow.
+   * Island gravity wells are 1.6 radii wide, starting just below the root and ending a little above
+   * the tallest crown, so a glide from one island toward the next stays inside somebody's aura.
    */
   lowGravityAt(x, y, z) {
     for (let i = 0; i < this.islands.length; i += 1) {
       const island = this.islands[i];
       const dx = x - island.x;
       const dz = z - island.z;
-      const aura = island.aura;
-      if (dx * dx + dz * dz > aura * aura) continue;
+      if (dx * dx + dz * dz > island.aura * island.aura) continue;
       if (y > island.y + island.ryTop * 2.1) continue;
       if (y < island.y - island.ryBottom * 1.45) continue;
       return true;
@@ -436,22 +468,32 @@ export class World {
     return false;
   }
 
-  /** Voxel DDA. Returns the first non-air cell, its normal, and the distance to its face. */
-  raycast(origin, dir, maxDistance = 6.5) {
+  /**
+   * Amanatides-Woo voxel traversal. Returns the first solid cell, the face normal that was crossed
+   * to enter it, and stops as soon as the next boundary lies beyond maxDistance.
+   */
+  raycast(origin, direction, maxDistance = 6.5) {
     let x = Math.floor(origin.x);
     let y = Math.floor(origin.y);
     let z = Math.floor(origin.z);
 
-    const stepX = dir.x > 0 ? 1 : -1;
-    const stepY = dir.y > 0 ? 1 : -1;
-    const stepZ = dir.z > 0 ? 1 : -1;
-    const invX = dir.x !== 0 ? Math.abs(1 / dir.x) : Infinity;
-    const invY = dir.y !== 0 ? Math.abs(1 / dir.y) : Infinity;
-    const invZ = dir.z !== 0 ? Math.abs(1 / dir.z) : Infinity;
+    const stepX = direction.x > 0 ? 1 : -1;
+    const stepY = direction.y > 0 ? 1 : -1;
+    const stepZ = direction.z > 0 ? 1 : -1;
 
-    let tMaxX = dir.x !== 0 ? ((stepX > 0 ? x + 1 - origin.x : origin.x - x) * invX) : Infinity;
-    let tMaxY = dir.y !== 0 ? ((stepY > 0 ? y + 1 - origin.y : origin.y - y) * invY) : Infinity;
-    let tMaxZ = dir.z !== 0 ? ((stepZ > 0 ? z + 1 - origin.z : origin.z - z) * invZ) : Infinity;
+    const deltaX = direction.x === 0 ? Infinity : Math.abs(1 / direction.x);
+    const deltaY = direction.y === 0 ? Infinity : Math.abs(1 / direction.y);
+    const deltaZ = direction.z === 0 ? Infinity : Math.abs(1 / direction.z);
+
+    let nextX = direction.x === 0
+      ? Infinity
+      : (stepX > 0 ? x + 1 - origin.x : origin.x - x) * deltaX;
+    let nextY = direction.y === 0
+      ? Infinity
+      : (stepY > 0 ? y + 1 - origin.y : origin.y - y) * deltaY;
+    let nextZ = direction.z === 0
+      ? Infinity
+      : (stepZ > 0 ? z + 1 - origin.z : origin.z - z) * deltaZ;
 
     let nx = 0;
     let ny = 1;
@@ -463,25 +505,24 @@ export class World {
         if (id !== AIR) return { x, y, z, id, nx, ny, nz };
       }
 
-      // Step into whichever axis boundary comes first.
-      if (tMaxX < tMaxY && tMaxX < tMaxZ) {
-        if (tMaxX > maxDistance) break;
+      if (nextX <= nextY && nextX <= nextZ) {
+        if (nextX > maxDistance) break;
         x += stepX;
-        tMaxX += invX;
+        nextX += deltaX;
         nx = -stepX;
         ny = 0;
         nz = 0;
-      } else if (tMaxY < tMaxZ) {
-        if (tMaxY > maxDistance) break;
+      } else if (nextY <= nextZ) {
+        if (nextY > maxDistance) break;
         y += stepY;
-        tMaxY += invY;
+        nextY += deltaY;
         nx = 0;
         ny = -stepY;
         nz = 0;
       } else {
-        if (tMaxZ > maxDistance) break;
+        if (nextZ > maxDistance) break;
         z += stepZ;
-        tMaxZ += invZ;
+        nextZ += deltaZ;
         nx = 0;
         ny = 0;
         nz = -stepZ;
@@ -491,15 +532,16 @@ export class World {
   }
 
   isNaturalCrystal(x, y, z) {
-    return this.naturalCrystals.has(cellKey(x, y, z));
+    return this.naturalCrystals.has(voxelId(x, y, z));
   }
 
-  /** Centres of natural crystals that still exist and touch open air, for the night halo. */
+  /** Centres of still-present natural crystals that touch open air, for the night halo points. */
   crystalPoints() {
     const points = [];
     this.naturalCrystals.forEach((key) => {
       const [x, y, z] = key.split(',').map(Number);
       if (this.get(x, y, z) !== CRYSTAL) return;
+
       const exposed =
         this.get(x + 1, y, z) === AIR ||
         this.get(x - 1, y, z) === AIR ||
@@ -507,6 +549,7 @@ export class World {
         this.get(x, y - 1, z) === AIR ||
         this.get(x, y, z + 1) === AIR ||
         this.get(x, y, z - 1) === AIR;
+
       if (exposed) points.push([x, y, z]);
     });
     return points;

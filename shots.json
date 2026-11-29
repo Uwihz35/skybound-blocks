@@ -2,21 +2,21 @@
   {
     "name": "1-sunset.jpg",
     "query": "?shot=sunset&seed=7",
-    "description": "Spawn island at sunset, looking west across the floating islands."
+    "description": "Standing near the home island's western rim at sunset, looking into the sun across the floating islands."
   },
   {
     "name": "2-build.jpg",
     "query": "?shot=build&seed=7",
-    "description": "Up close to a half-built wall, one block broken with chips still in the air."
+    "description": "Close to a half-built wall of stone, wood and crystal, one plank knocked out with chips still in the air."
   },
   {
     "name": "3-glide.jpg",
     "query": "?shot=glide&seed=7",
-    "description": "Mid-air between islands with the glider canopy open and the cloud sea below."
+    "description": "Mid-air between islands with the glider canopy open and the cloud sea lying far below."
   },
   {
     "name": "4-night.jpg",
     "query": "?shot=night&seed=7",
-    "description": "A crystal spire glowing under the stars after sunset."
+    "description": "A crystal spire glowing under the stars after sunset, seen from a neighbouring island's grass."
   }
 ]

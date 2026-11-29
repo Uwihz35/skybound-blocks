@@ -1,6 +1,11 @@
-// The renderer and everything the camera sees: one shader material for all chunk meshes (atlas,
-// sunlight, baked occlusion, crystal glow, distance fog), a block highlight, and one Points cloud of
-// crystal haloes. Chunks rebuild only when the world says a block changed.
+// Rendering. One WebGLRenderer, one scene, and one shader material shared by every chunk mesh. The
+// material combines the painted atlas with a directional sun (or moon), per-face flat shading,
+// baked corner occlusion, a pulsing glow channel for crystal and distance fog whose colour the sky
+// hands over every frame.
+//
+// Chunk meshes are created on demand and rebuilt only when world.takeDirty() reports them; a player
+// edit therefore costs one or two small geometry rebuilds, not a world remesh.
+
 import * as THREE from '../vendor/three.module.min.js';
 import { CRYSTAL } from './blocks.js';
 import { buildChunkGeometry } from './mesher.js';
@@ -8,16 +13,17 @@ import { CHUNK } from './world.js';
 
 const FOG_NEAR = 95;
 const FOG_FAR = 310;
-const HIGHLIGHT_COLOR = 0xffffff;
-const CRYSTAL_COLOR = 0x9ff4ff;
-const HIGHLIGHT_SIZE = 1.006;
+const CRYSTAL_TINT = 0x9ff4ff;
+const HIGHLIGHT_TINT = 0xffffff;
+const HIGHLIGHT_SCALE = 1.006;
 
-const vertexShader = /* glsl */ `
+const blockVertex = /* glsl */ `
   attribute float aShade;
   attribute float aGlow;
+
   varying vec2 vUv;
   varying vec3 vNormal;
-  varying vec3 vWorld;
+  varying vec3 vWorldPosition;
   varying float vShade;
   varying float vGlow;
 
@@ -26,13 +32,14 @@ const vertexShader = /* glsl */ `
     vNormal = normal;
     vShade = aShade;
     vGlow = aGlow;
-    vec4 world = modelMatrix * vec4(position, 1.0);
-    vWorld = world.xyz;
-    gl_Position = projectionMatrix * viewMatrix * world;
+
+    vec4 worldPosition = modelMatrix * vec4(position, 1.0);
+    vWorldPosition = worldPosition.xyz;
+    gl_Position = projectionMatrix * viewMatrix * worldPosition;
   }
 `;
 
-const fragmentShader = /* glsl */ `
+const blockFragment = /* glsl */ `
   uniform sampler2D uMap;
   uniform vec3 uSunDir;
   uniform vec3 uSunColor;
@@ -45,32 +52,35 @@ const fragmentShader = /* glsl */ `
 
   varying vec2 vUv;
   varying vec3 vNormal;
-  varying vec3 vWorld;
+  varying vec3 vWorldPosition;
   varying float vShade;
   varying float vGlow;
 
   void main() {
     vec4 texel = texture2D(uMap, vUv);
+    // Leaves are cut out on alpha; the atlas keeps those pixels transparent.
     if (texel.a < 0.5) discard;
 
-    vec3 n = normalize(vNormal);
-    float sun = max(dot(n, normalize(uSunDir)), 0.0);
-    vec3 lit = texel.rgb * (uAmbient + uSunColor * sun);
+    vec3 normal = normalize(vNormal);
+    float daylight = max(dot(normal, normalize(uSunDir)), 0.0);
+    vec3 lit = texel.rgb * (uAmbient + uSunColor * daylight);
     lit *= vShade;
 
-    float pulse = 0.74 + 0.26 * sin(uTime * 1.6 + vWorld.x * 0.55 + vWorld.z * 0.75 + vWorld.y * 0.4);
+    // Crystal breathes rather than obeys the sun; the night factor only strengthens it.
+    float pulse = 0.74 + 0.26 * sin(
+      uTime * 1.6 + vWorldPosition.x * 0.55 + vWorldPosition.z * 0.75 + vWorldPosition.y * 0.4
+    );
     vec3 crystal = texel.rgb * (0.85 + uNight * 0.9) * pulse;
     crystal += vec3(0.08, 0.3, 0.38) * (0.12 + uNight * 0.75) * pulse;
     lit = mix(lit, crystal, vGlow);
 
-    float dist = length(vWorld - cameraPosition);
-    float fog = smoothstep(uFogNear, uFogFar, dist);
-    gl_FragColor = vec4(mix(lit, uFogColor, fog), 1.0);
+    float distanceToEye = length(vWorldPosition - cameraPosition);
+    float haze = smoothstep(uFogNear, uFogFar, distanceToEye);
+    gl_FragColor = vec4(mix(lit, uFogColor, haze), 1.0);
   }
 `;
 
-const chunkKeyOf = (cx, cz) => `${cx},${cz}`;
-const parseChunkKey = (key) => key.split(',').map(Number);
+const splitKey = (key) => key.split(',').map(Number);
 
 export function createView(canvas, atlas) {
   const renderer = new THREE.WebGLRenderer({
@@ -102,8 +112,8 @@ export function createView(canvas, atlas) {
 
   const material = new THREE.ShaderMaterial({
     uniforms,
-    vertexShader,
-    fragmentShader,
+    vertexShader: blockVertex,
+    fragmentShader: blockFragment,
     side: THREE.DoubleSide,
   });
 
@@ -111,51 +121,51 @@ export function createView(canvas, atlas) {
   scene.add(chunkGroup);
   const meshes = new Map();
 
-  function dropChunk(key) {
+  function removeChunk(key) {
     const mesh = meshes.get(key);
-    if (!mesh) return;
+    if (mesh === undefined) return;
     chunkGroup.remove(mesh);
     mesh.geometry.dispose();
     meshes.delete(key);
   }
 
   function rebuildChunk(world, cx, cz) {
-    const key = chunkKeyOf(cx, cz);
-    dropChunk(key);
+    const key = `${cx},${cz}`;
+    removeChunk(key);
 
     const geometry = buildChunkGeometry(world, cx, cz, atlas);
-    if (!geometry) return;
+    if (geometry === null) return;
 
     const mesh = new THREE.Mesh(geometry, material);
     mesh.position.set(cx * CHUNK, 0, cz * CHUNK);
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
-    mesh.frustumCulled = true;
     chunkGroup.add(mesh);
     meshes.set(key, mesh);
   }
 
-  /** Drops every chunk mesh and rebuilds from the current world. */
+  /** Drops every existing mesh and builds one per non-empty chunk. */
   function buildWorld(world) {
-    [...meshes.keys()].forEach(dropChunk);
+    for (const key of [...meshes.keys()]) removeChunk(key);
     for (const key of world.filledChunks()) {
-      const [cx, cz] = parseChunkKey(key);
+      const [cx, cz] = splitKey(key);
       rebuildChunk(world, cx, cz);
     }
   }
 
-  /** Rebuilds only the chunks edited since the last call. */
+  /** Rebuilds the chunks edited since the previous frame. */
   function sync(world) {
-    const dirty = world.takeDirty();
-    for (let i = 0; i < dirty.length; i += 1) {
-      const [cx, cz] = parseChunkKey(dirty[i]);
+    for (const key of world.takeDirty()) {
+      const [cx, cz] = splitKey(key);
       rebuildChunk(world, cx, cz);
     }
   }
 
   const highlight = new THREE.LineSegments(
-    new THREE.EdgesGeometry(new THREE.BoxGeometry(HIGHLIGHT_SIZE, HIGHLIGHT_SIZE, HIGHLIGHT_SIZE)),
-    new THREE.LineBasicMaterial({ color: HIGHLIGHT_COLOR, transparent: true, opacity: 0.9 }),
+    new THREE.EdgesGeometry(
+      new THREE.BoxGeometry(HIGHLIGHT_SCALE, HIGHLIGHT_SCALE, HIGHLIGHT_SCALE),
+    ),
+    new THREE.LineBasicMaterial({ color: HIGHLIGHT_TINT, transparent: true, opacity: 0.9 }),
   );
   highlight.visible = false;
   highlight.renderOrder = 2;
@@ -164,10 +174,11 @@ export function createView(canvas, atlas) {
   let glowPoints = null;
   let glowVersion = -1;
 
+  /** Adds the additive point cloud that turns natural crystals into visible night lights. */
   function createGlow(texture) {
     const glowMaterial = new THREE.PointsMaterial({
       map: texture,
-      color: CRYSTAL_COLOR,
+      color: CRYSTAL_TINT,
       size: 3.4,
       transparent: true,
       opacity: 0,
@@ -175,26 +186,29 @@ export function createView(canvas, atlas) {
       blending: THREE.AdditiveBlending,
       sizeAttenuation: true,
     });
+
     glowPoints = new THREE.Points(new THREE.BufferGeometry(), glowMaterial);
     glowPoints.frustumCulled = false;
     scene.add(glowPoints);
     return glowPoints;
   }
 
-  /** Refreshes the halo positions only when a crystal changed, then follows the night factor. */
+  /** Rebuilds the halo positions only when a crystal changed, then tracks the night factor. */
   function updateGlow(world, night) {
-    if (!glowPoints) return;
+    if (glowPoints === null) return;
 
     if (glowVersion !== world.crystalVersion) {
       glowVersion = world.crystalVersion;
       const crystals = world.crystalPoints();
       const centres = new Float32Array(crystals.length * 3);
+
       for (let i = 0; i < crystals.length; i += 1) {
         const [x, y, z] = crystals[i];
         centres[i * 3] = x + 0.5;
         centres[i * 3 + 1] = y + 0.5;
         centres[i * 3 + 2] = z + 0.5;
       }
+
       glowPoints.geometry.dispose();
       const geometry = new THREE.BufferGeometry();
       geometry.setAttribute('position', new THREE.BufferAttribute(centres, 3));
@@ -204,27 +218,30 @@ export function createView(canvas, atlas) {
     glowPoints.material.opacity = 0.06 + night * 0.78;
   }
 
+  /** Copies the sky's palette and fog distances onto the shader and scene fog. */
   function applySky(sky) {
     uniforms.uSunDir.value.copy(sky.sunDir);
     uniforms.uSunColor.value.copy(sky.sunColor).multiplyScalar(sky.sunStrength);
     uniforms.uAmbient.value.copy(sky.ambient);
     uniforms.uFogColor.value.copy(sky.fog);
     uniforms.uNight.value = sky.night;
+    uniforms.uFogNear.value = sky.fogNear;
+    uniforms.uFogFar.value = sky.fogFar;
+
     scene.fog.color.copy(sky.fog);
     scene.fog.near = sky.fogNear;
     scene.fog.far = sky.fogFar;
-    uniforms.uFogNear.value = sky.fogNear;
-    uniforms.uFogFar.value = sky.fogFar;
   }
 
+  /** Outlines the aimed block, tinted cyan when that block is crystal. */
   function setHighlight(hit) {
-    if (!hit) {
+    if (hit === null || hit === undefined) {
       highlight.visible = false;
       return;
     }
     highlight.visible = true;
     highlight.position.set(hit.x + 0.5, hit.y + 0.5, hit.z + 0.5);
-    highlight.material.color.setHex(hit.id === CRYSTAL ? CRYSTAL_COLOR : HIGHLIGHT_COLOR);
+    highlight.material.color.setHex(hit.id === CRYSTAL ? CRYSTAL_TINT : HIGHLIGHT_TINT);
   }
 
   function resize() {
@@ -247,9 +264,9 @@ export function createView(canvas, atlas) {
     updateGlow,
     applySky,
     setHighlight,
-    render: () => renderer.render(scene, camera),
-    setTime: (t) => {
-      uniforms.uTime.value = t;
+    setTime: (time) => {
+      uniforms.uTime.value = time;
     },
+    render: () => renderer.render(scene, camera),
   };
 }

@@ -1,23 +1,20 @@
-// The four screenshot scenes behind ?shot=sunset|build|glide|night. Each one places the real player
-// and camera, and the build scene edits the real voxel world and throws real block chips, so every
-// capture is a render of the game's own code rather than a posed painting.
+// The four scenes behind ?shot=sunset|build|glide|night. Every one of them moves the real player,
+// aims the real camera, and (for build) edits the real voxel world, so a screenshot is a render of
+// the game playing itself rather than a painted backdrop.
+
 import { AIR, BLOCKS, CRYSTAL, DIRT, GRASS, STONE, WOOD } from './blocks.js';
 import { EYE } from './player.js';
 
-/** Points the player's head at a world position. */
-function aimAt(player, x, y, z) {
-  const eyeY = player.pos.y + EYE;
+/** Turns the head toward a world point. */
+function lookAtPoint(player, x, y, z) {
   const dx = x - player.pos.x;
-  const dy = y - eyeY;
+  const dy = y - (player.pos.y + EYE);
   const dz = z - player.pos.z;
   player.yaw = Math.atan2(-dx, -dz);
   player.pitch = Math.atan2(dy, Math.hypot(dx, dz));
 }
 
-/**
- * A column of grass with two clear blocks above it, so a camera can stand there without clipping.
- * Null when the column is missing, not grass, or already covered.
- */
+/** A grass block with two clear blocks above it: somewhere a camera can stand without clipping. */
 function standingSpot(world, x, z) {
   const height = world.surfaceHeight(x, z);
   if (height < 1) return null;
@@ -27,12 +24,12 @@ function standingSpot(world, x, z) {
   return { x, y: height + 1, z };
 }
 
-/** How many blocks above the ground block the view along a direction. */
-function blockedAhead(world, spot, dirX, dirZ, len) {
+/** Counts solid blocks in the corridor ahead at head height, used to prefer an open view. */
+function corridorBlockage(world, spot, dirX, dirZ, length) {
   let blocked = 0;
-  for (let d = 2; d <= len; d += 1) {
-    const x = Math.round(spot.x + dirX * d);
-    const z = Math.round(spot.z + dirZ * d);
+  for (let step = 2; step <= length; step += 1) {
+    const x = Math.round(spot.x + dirX * step);
+    const z = Math.round(spot.z + dirZ * step);
     for (let dy = 0; dy <= 3; dy += 1) {
       if (world.get(x, spot.y + dy, z) !== AIR) blocked += 1;
     }
@@ -40,38 +37,40 @@ function blockedAhead(world, spot, dirX, dirZ, len) {
   return blocked;
 }
 
-/** Walks rings outward from a centre and returns the first standing spot. */
-function nearestStandingSpot(world, cx, cz, radius = 9) {
+/** The first standing spot found walking rings outward from a centre. */
+function nearestSpot(world, cx, cz, radius = 9, accept = () => true) {
   for (let r = 0; r <= radius; r += 1) {
-    const steps = r === 0 ? 1 : Math.max(1, Math.round(r * 6));
-    for (let i = 0; i < steps; i += 1) {
-      const angle = (i / steps) * Math.PI * 2;
+    const samples = r === 0 ? 1 : Math.max(1, Math.round(r * 6));
+    for (let i = 0; i < samples; i += 1) {
+      const angle = (i / samples) * Math.PI * 2;
       const spot = standingSpot(
         world,
         Math.round(cx + Math.cos(angle) * r),
         Math.round(cz + Math.sin(angle) * r),
       );
-      if (spot) return spot;
+      if (spot !== null && accept(spot)) return spot;
     }
   }
   return null;
 }
 
-/** The closest standing spot whose sightline in (dirX, dirZ) is clearest. */
-function clearestStandingSpot(world, cx, cz, radius, dirX, dirZ, len) {
+/** The closest standing spot whose view along (dirX, dirZ) is least blocked. */
+function clearestSpot(world, cx, cz, radius, dirX, dirZ, length, accept = () => true) {
   let best = null;
   let bestScore = Infinity;
+
   for (let r = 0; r <= radius; r += 1) {
-    const steps = r === 0 ? 1 : Math.max(1, Math.round(r * 8));
-    for (let i = 0; i < steps; i += 1) {
-      const angle = (i / steps) * Math.PI * 2;
+    const samples = r === 0 ? 1 : Math.max(1, Math.round(r * 8));
+    for (let i = 0; i < samples; i += 1) {
+      const angle = (i / samples) * Math.PI * 2;
       const spot = standingSpot(
         world,
         Math.round(cx + Math.cos(angle) * r),
         Math.round(cz + Math.sin(angle) * r),
       );
-      if (!spot) continue;
-      const score = blockedAhead(world, spot, dirX, dirZ, len) * 1000 + r;
+      if (spot === null || !accept(spot)) continue;
+
+      const score = corridorBlockage(world, spot, dirX, dirZ, length) * 1000 + r;
       if (score < bestScore) {
         bestScore = score;
         best = spot;
@@ -81,36 +80,32 @@ function clearestStandingSpot(world, cx, cz, radius, dirX, dirZ, len) {
   return best;
 }
 
-/** Drops the body onto a spot with no leftover momentum. */
+/** Puts the body on a spot with no momentum left over. */
 function plantFeet(player, spot) {
   player.pos.set(spot.x + 0.5, spot.y + 0.05, spot.z + 0.5);
   player.vel.set(0, 0, 0);
   player.onGround = true;
 }
 
+/** A half-built wall on the home island, one plank freshly knocked out of it. */
 function stageBuild(ctx) {
-  const { world, player, hud, view, particles, run } = ctx;
+  const { world, player, hud, view, particles } = ctx;
   ctx.setPhase(0.4);
   ctx.setShards(5);
   ctx.select(3);
 
-  const spot = nearestStandingSpot(world, world.spawn.x + 3, world.spawn.z + 5, 5) ?? {
-    x: Math.floor(world.spawn.x),
-    y: Math.floor(world.spawn.y),
-    z: Math.floor(world.spawn.z + 6),
-  };
-  const bx = spot.x;
-  const by = spot.y;
-  const bz = spot.z;
+  const near = nearestSpot(world, world.spawn.x + 3, world.spawn.z + 5, 5);
+  const bx = near !== null ? near.x : Math.floor(world.spawn.x);
+  const by = near !== null ? near.y : Math.floor(world.spawn.y);
+  const bz = near !== null ? near.z : Math.floor(world.spawn.z + 6);
 
-  // Clear a small work yard above the ground.
+  // Flatten a small yard so the wall and camera have room.
   for (let dx = -3; dx <= 3; dx += 1) {
     for (let dz = -5; dz <= 4; dz += 1) {
       for (let dy = 0; dy <= 4; dy += 1) world.set(bx + dx, by + dy, bz + dz, AIR);
     }
   }
 
-  // A low wall with a wood tower, then one plank knocked out with real chips flying.
   for (let i = -1; i <= 1; i += 1) {
     world.set(bx + i, by, bz - 3, STONE);
     world.set(bx + i, by + 1, bz - 3, WOOD);
@@ -125,12 +120,14 @@ function stageBuild(ctx) {
 
   plantFeet(player, { x: bx, y: by, z: bz + 2 });
   player.pos.z = bz + 2.4;
-  aimAt(player, bx + 0.3, by + 1.25, bz - 3);
+  lookAtPoint(player, bx + 0.3, by + 1.25, bz - 3);
+
   view.setHighlight({ x: bx, y: by + 1, z: bz - 3, id: WOOD });
   hud.toast('Place wood · break stone', 4000);
   particles.update(0);
 }
 
+/** Between the home island and the next one west, canopy open over the cloud sea. */
 function stageGlide(ctx) {
   const { world, player, hud, run } = ctx;
   ctx.setPhase(0.468);
@@ -138,10 +135,10 @@ function stageGlide(ctx) {
   ctx.select(4);
 
   const home = world.islands[0];
-  const west = world.islands
+  const westernIslands = world.islands
     .filter((island) => !island.home && island.y < 60)
-    .sort((a, b) => a.x - b.x)[0];
-  const target = west ?? home;
+    .sort((a, b) => a.x - b.x);
+  const target = westernIslands[0] ?? home;
 
   player.pos.set(
     (home.x + target.x) * 0.5,
@@ -151,42 +148,52 @@ function stageGlide(ctx) {
   player.vel.set(0, -1.4, 0);
   player.onGround = false;
   player.gliding = true;
-  aimAt(player, target.x, target.y + 7, target.z);
+  lookAtPoint(player, target.x, target.y + 7, target.z);
+
   hud.setGravity(true);
   hud.setGliding(true);
   hud.toast('Hold Space to glide', 4000);
   run.elapsed = 138;
 }
 
+/** A crystal spire on a neighbouring island, seen after sunset. */
 function stageNight(ctx) {
   const { world, player, hud, run } = ctx;
   ctx.setPhase(0.665);
   ctx.setShards(9);
   ctx.select(5);
 
-  const spires = world.spires.filter((spire) => !spire.island.home && spire.height >= 2);
-  const spire = spires[0] ?? world.spires[0];
-  if (!spire) return;
+  const candidates = world.spires.filter((spire) => !spire.island.home && spire.height >= 2);
+  const spire = candidates[0] ?? world.spires[0];
+  if (spire === undefined) return;
 
-  const towardX = spire.x - (spire.x + 8);
-  const towardZ = spire.z - (spire.z + 3);
-  const distance = Math.hypot(towardX, towardZ);
+  const approachX = spire.x + 8;
+  const approachZ = spire.z + 3;
+  const dx = spire.x - approachX;
+  const dz = spire.z - approachZ;
+  const distance = Math.hypot(dx, dz);
+
+  // Keep clear of the other spires so this one reads as a whole silhouette, not a wall of crystal.
+  const awayFromSpires = (spot) =>
+    world.spires.every((other) => Math.hypot(other.x - spot.x, other.z - spot.z) > 4.5);
+
   const spot =
-    clearestStandingSpot(world, spire.x + 8, spire.z + 3, 5, towardX / distance, towardZ / distance, distance) ??
-    nearestStandingSpot(world, spire.x + 8, spire.z + 3, 7) ?? {
-      x: spire.x + 8,
-      y: world.surfaceHeight(spire.x + 8, spire.z + 3) + 1,
-      z: spire.z + 3,
+    clearestSpot(world, approachX, approachZ, 7, dx / distance, dz / distance, distance, awayFromSpires) ??
+    nearestSpot(world, approachX, approachZ, 9, awayFromSpires) ??
+    nearestSpot(world, approachX, approachZ, 9) ?? {
+      x: approachX,
+      y: world.surfaceHeight(approachX, approachZ) + 1,
+      z: approachZ,
     };
 
   plantFeet(player, spot);
-  aimAt(player, spire.x + 0.5, spire.y + 1.6, spire.z + 0.5);
+  lookAtPoint(player, spire.x + 0.5, spire.y + 1.6, spire.z + 0.5);
   hud.setGravity(true);
   hud.toast('Crystal wakes after sunset', 4200);
   run.elapsed = 206;
 }
 
-/** Near the spawn island's rim, looking west into the setting sun. */
+/** Near the home island's western rim, looking into the setting sun. */
 function stageSunset(ctx) {
   const { world, player, hud, run } = ctx;
   ctx.setPhase(0.492);
@@ -194,15 +201,17 @@ function stageSunset(ctx) {
   ctx.select(1);
 
   const home = world.islands[0];
-  const sun = { x: -0.95, z: -0.29 };
-  const spot =
-    clearestStandingSpot(world, home.x + 21, home.z - 2, 7, sun.x, sun.z, 30) ??
-    nearestStandingSpot(world, home.x + 21, home.z - 2, 12) ??
-    nearestStandingSpot(world, home.x, home.z, 12);
+  const sunX = -0.95;
+  const sunZ = -0.29;
 
-  if (spot) {
+  const spot =
+    clearestSpot(world, home.x + 21, home.z - 2, 7, sunX, sunZ, 30) ??
+    nearestSpot(world, home.x + 21, home.z - 2, 12) ??
+    nearestSpot(world, home.x, home.z, 12);
+
+  if (spot !== null) {
     plantFeet(player, spot);
-    aimAt(player, player.pos.x + sun.x * 80, player.pos.y + 6, player.pos.z + sun.z * 80);
+    lookAtPoint(player, player.pos.x + sunX * 80, player.pos.y + 6, player.pos.z + sunZ * 80);
     hud.setGravity(true);
   }
   run.elapsed = 96;
@@ -216,8 +225,9 @@ const SCENES = {
 };
 
 export function stageShot(name, ctx) {
-  const { world, player, hud, view, particles, run } = ctx;
+  const { world, player, hud, view, run } = ctx;
 
+  // Every scene starts from a neutral body state.
   player.vel.set(0, 0, 0);
   player.gliding = false;
   player.onGround = true;
@@ -227,6 +237,6 @@ export function stageShot(name, ctx) {
   ctx.select(0);
   run.elapsed = 92;
 
-  const scene = SCENES[name] ?? stageSunset;
+  const scene = SCENES[name] ?? SCENES.sunset;
   scene(ctx);
 }

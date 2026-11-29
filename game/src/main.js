@@ -1,8 +1,12 @@
-// Boot and the one loop. It owns the run state (title, play, paused, won, lost), the day clock, block
-// edits and the shard goal. Rendering, world data, input and HUD each live in their own module.
+// Boot and the single frame loop. This module owns the run (title, play, paused, won, lost), the
+// day clock, the shard goal and every world edit. Everything else — rendering, voxels, input, HUD,
+// sky, sound — lives in its own file with a narrow interface.
 //
-// ?seed=N fixes the world. ?shot=sunset|build|glide|night stages that screenshot scene and sets
-// window.__shotReady once two frames are painted. ?debug=1 exposes window.__debug for play-testing.
+// URL options:
+//   ?seed=N                    build that world instead of a random one
+//   ?shot=sunset|build|glide|night   stage a screenshot scene; sets window.__shotReady in two frames
+//   ?debug=1                   expose window.__debug for the play-test harness
+
 import * as THREE from '../vendor/three.module.min.js';
 import { BLOCKS, CRYSTAL, HOTBAR, SHARD_GOAL } from './blocks.js';
 import { createAtlas, createCloudTexture, createGlowTexture } from './textures.js';
@@ -17,38 +21,42 @@ import { createAudio } from './audio.js';
 import { createParticles } from './particles.js';
 import { stageShot } from './shots.js';
 
-const DAY_LENGTH = 480;
+const SECONDS_PER_DAY = 480;
 const START_PHASE = 0.34;
 const REACH = 6.4;
-const VOID_Y = -12;
+const VOID_FLOOR = -12;
 const TITLE_ORBIT = 52;
-const TITLE_HEIGHT = 13;
-const MAX_STEP = 0.05;
+const TITLE_LIFT = 13;
+const MAX_FRAME = 0.05;
+const MOUSE_SENSITIVITY = 0.0023;
 
-const query = new URLSearchParams(window.location.search);
-const shotMode = Boolean(query.get('shot'));
-const shotName = query.get('shot');
-const seedArg = Number.parseInt(query.get('seed') ?? '', 10);
-const seed = Number.isFinite(seedArg) ? seedArg : Math.floor(Math.random() * 1e9);
+const params = new URLSearchParams(window.location.search);
+const shotMode = params.has('shot');
+const shotName = params.get('shot');
+const seedParam = Number.parseInt(params.get('seed') ?? '', 10);
+const initialSeed = Number.isFinite(seedParam) ? seedParam : Math.floor(Math.random() * 1e9);
 
-// ---------------------------------------------------------------- construction
+// ------------------------------------------------------------------ build the world once
 
 const canvas = document.getElementById('game');
 const atlas = createAtlas();
 const view = createView(canvas, atlas);
+
 const sky = createSky();
 view.scene.add(sky.group);
+
 const clouds = createClouds(createCloudTexture());
 view.scene.add(clouds.group);
+
 view.createGlow(createGlowTexture());
 
-const world = createWorld(seed);
+const world = createWorld(initialSeed);
 const particles = createParticles(view.scene);
 const audio = createAudio();
 const player = createPlayer(world);
 view.camera.add(player.glider);
 
-const run = { mode: 'title', shards: 0, elapsed: 0, selected: 0, phase: 0.492, seed };
+const run = { mode: 'title', shards: 0, elapsed: 0, selected: 0, phase: 0.492, seed: initialSeed };
 const input = createInput(canvas, { onLockChange, onCanvasClick });
 const hud = createHud(atlas, { onStart, onResume, onAgain });
 
@@ -61,7 +69,7 @@ hud.setGliding(false);
 
 const aimEye = new THREE.Vector3();
 const aimDir = new THREE.Vector3();
-let lastFrame = performance.now();
+let previousFrame = performance.now();
 let visualTime = 0;
 let firstFrame = true;
 let shotFrames = 0;
@@ -69,9 +77,8 @@ let wasGliding = false;
 
 const clamp = (value, lo, hi) => Math.max(lo, Math.min(hi, value));
 
-// ---------------------------------------------------------------- run state
+// ------------------------------------------------------------------ state changes
 
-/** Puts the HUD back into the state a fresh run starts in. */
 function resetHud() {
   hud.showHud(true);
   hud.setShards(run.shards);
@@ -90,6 +97,7 @@ function onAgain() {
   startRun(true);
 }
 
+/** Enters play. A fresh run also throws away the old world and grows a new one. */
 function startRun(freshWorld) {
   if (freshWorld) {
     run.seed = Math.floor(Math.random() * 1e9);
@@ -117,16 +125,12 @@ function startRun(freshWorld) {
   }
 }
 
-function resumeRun() {
+function onResume() {
   if (run.mode !== 'paused') return;
   input.clear();
   hud.showPause(false);
   run.mode = 'play';
   input.requestLock();
-}
-
-function onResume() {
-  resumeRun();
 }
 
 function onCanvasClick() {
@@ -144,6 +148,7 @@ function onLockChange(locked) {
     return;
   }
 
+  // Losing the pointer mid-run means the player reached for Escape: show the pause panel.
   if (run.mode === 'play') {
     run.mode = 'paused';
     input.clear();
@@ -176,20 +181,20 @@ function lose(reason) {
   audio.lose();
 }
 
-// ---------------------------------------------------------------- edits
+// ------------------------------------------------------------------ world edits
 
-/** Removes the aimed block; a natural crystal pays a shard and may end the run. */
+/** Removes the aimed block. A natural crystal pays a shard and may end the run. */
 function breakBlock(hit) {
   const id = world.get(hit.x, hit.y, hit.z);
-  if (!id) return false;
+  if (id === 0) return false;
 
-  const isShard = id === CRYSTAL && world.isNaturalCrystal(hit.x, hit.y, hit.z);
+  const paysShard = id === CRYSTAL && world.isNaturalCrystal(hit.x, hit.y, hit.z);
   if (!world.set(hit.x, hit.y, hit.z, 0)) return false;
 
   particles.burst(hit.x, hit.y, hit.z, BLOCKS[id].color);
   audio.breakBlock(id);
 
-  if (isShard) {
+  if (paysShard) {
     run.shards += 1;
     hud.setShards(run.shards);
     audio.shard();
@@ -202,15 +207,16 @@ function breakBlock(hit) {
   return true;
 }
 
-/** Places the selected hotbar block against the aimed face, never inside the player. */
+/** Places the selected block against the aimed face, but never inside the player's body. */
 function placeBlock(hit) {
-  const id = HOTBAR[run.selected];
   const x = hit.x + hit.nx;
   const y = hit.y + hit.ny;
   const z = hit.z + hit.nz;
 
   if (world.get(x, y, z) !== 0) return false;
   if (player.overlapsBlock(x, y, z)) return false;
+
+  const id = HOTBAR[run.selected];
   if (!world.set(x, y, z, id)) return false;
 
   particles.burst(x, y, z, BLOCKS[id].color, 4);
@@ -218,23 +224,24 @@ function placeBlock(hit) {
   return true;
 }
 
-// ---------------------------------------------------------------- per mode
+// ------------------------------------------------------------------ per-mode updates
 
-/** Title screen: a slow orbit around the home island, always looking back at it. */
+/** Title screen: a slow orbit that keeps the home island and its ring in view. */
 function updateTitle(time) {
   const home = world.islands[0];
   const angle = 0.66 + Math.sin(time * 0.05) * 0.12;
+
   view.camera.position.set(
     home.x + Math.cos(angle) * TITLE_ORBIT,
-    home.y + TITLE_HEIGHT + Math.sin(time * 0.09) * 1.4,
+    home.y + TITLE_LIFT + Math.sin(time * 0.09) * 1.4,
     home.z + Math.sin(angle) * TITLE_ORBIT,
   );
   view.camera.lookAt(home.x - 18, home.y + 8, home.z - 9);
 }
 
 function turnCamera(actions) {
-  player.yaw -= actions.lookX * 0.0023;
-  player.pitch = clamp(player.pitch - actions.lookY * 0.0023, -1.5, 1.5);
+  player.yaw -= actions.lookX * MOUSE_SENSITIVITY;
+  player.pitch = clamp(player.pitch - actions.lookY * MOUSE_SENSITIVITY, -1.5, 1.5);
 }
 
 function chooseSlot(actions) {
@@ -242,9 +249,9 @@ function chooseSlot(actions) {
     run.selected = actions.slot;
     hud.setSlot(run.selected);
   }
-  if (actions.wheel) {
-    const total = HOTBAR.length;
-    run.selected = (run.selected + actions.wheel + total) % total;
+  if (actions.wheel !== 0) {
+    const count = HOTBAR.length;
+    run.selected = (run.selected + actions.wheel + count) % count;
     hud.setSlot(run.selected);
   }
 }
@@ -262,25 +269,26 @@ function updatePlay(dt) {
   player.applyCamera(view.camera, visualTime);
 
   run.elapsed += dt;
-  run.phase = (run.phase + dt / DAY_LENGTH) % 1;
+  run.phase = (run.phase + dt / SECONDS_PER_DAY) % 1;
 
   player.eye(aimEye);
   view.camera.getWorldDirection(aimDir);
   const hit = world.raycast(aimEye, aimDir, REACH);
   view.setHighlight(hit);
-  if (actions.break && hit) breakBlock(hit);
-  if (actions.place && hit) placeBlock(hit);
 
-  if (player.pos.y < VOID_Y) lose('You fell into the endless sky.');
+  if (actions.break && hit !== null) breakBlock(hit);
+  if (actions.place && hit !== null) placeBlock(hit);
+
+  if (player.pos.y < VOID_FLOOR) lose('You fell into the endless sky.');
 }
 
-// ---------------------------------------------------------------- frames
+// ------------------------------------------------------------------ the loop
 
 function frame(now) {
   requestAnimationFrame(frame);
 
-  const dt = Math.min((now - lastFrame) / 1000, MAX_STEP);
-  lastFrame = now;
+  const dt = Math.min((now - previousFrame) / 1000, MAX_FRAME);
+  previousFrame = now;
   visualTime += dt;
 
   if (!shotMode) {
@@ -304,6 +312,7 @@ function frame(now) {
   view.setTime(visualTime);
   clouds.update(shotMode ? 0.016 : dt, skyState);
   if (!shotMode) particles.update(dt);
+
   view.sync(world);
   view.updateGlow(world, skyState.night);
   view.render();
@@ -319,7 +328,7 @@ function frame(now) {
   }
 }
 
-// ---------------------------------------------------------------- staged shots
+// ------------------------------------------------------------------ staged screenshots
 
 const shotContext = {
   world,
@@ -351,7 +360,9 @@ if (shotMode) {
   player.applyCamera(view.camera, 0);
 }
 
-/** Re-aims from the body and returns what the crosshair is on right now. */
+// ------------------------------------------------------------------ debug surface
+
+/** Re-aims from the body and returns whatever the crosshair is on. */
 function aimHit() {
   player.applyCamera(view.camera, 0);
   player.eye(aimEye);
@@ -359,7 +370,7 @@ function aimHit() {
   return world.raycast(aimEye, aimDir, REACH);
 }
 
-if (query.has('debug') || shotMode) {
+if (params.has('debug') || shotMode) {
   window.__THREE = THREE;
   window.__debug = {
     run,
@@ -390,11 +401,11 @@ if (query.has('debug') || shotMode) {
     aim: () => aimHit(),
     breakAhead: () => {
       const hit = aimHit();
-      return hit ? breakBlock(hit) : null;
+      return hit === null ? null : breakBlock(hit);
     },
     placeAhead: () => {
       const hit = aimHit();
-      return hit ? placeBlock(hit) : null;
+      return hit === null ? null : placeBlock(hit);
     },
     mode: () => run.mode,
   };
